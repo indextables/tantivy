@@ -396,4 +396,78 @@ pub(crate) mod tests {
         assert_eq!(&matching_docs(r#"arr.text:"elliot smith""#), &[2]);
         Ok(())
     }
+
+    fn not_phrase_docs(index: &Index, phrase: &[&str]) -> crate::Result<Vec<DocId>> {
+        use crate::collector::DocSetCollector;
+        use crate::query::{AllQuery, BooleanQuery, Occur, Query};
+        let text_field = index.schema().get_field("text").unwrap();
+        let terms: Vec<Term> = phrase
+            .iter()
+            .map(|text| Term::from_field_text(text_field, text))
+            .collect();
+        let query = BooleanQuery::new(vec![
+            (Occur::Must, Box::new(AllQuery) as Box<dyn Query>),
+            (Occur::MustNot, Box::new(PhraseQuery::new(terms))),
+        ]);
+        let searcher = index.reader()?.searcher();
+        let mut docs: Vec<DocId> = searcher
+            .search(&query, &DocSetCollector)?
+            .into_iter()
+            .map(|doc_address| doc_address.doc_id)
+            .collect();
+        docs.sort_unstable();
+        Ok(docs)
+    }
+
+    // `Exclude` probes its exclusion set with `seek_danger` from the first document of the
+    // underlying docset, while `PhraseScorer::new` has already advanced the phrase scorer to its
+    // first match.
+    #[test]
+    pub fn test_must_not_phrase_first_match_after_first_doc() -> crate::Result<()> {
+        let index = create_index(&["a c", "b a", "a c b", "a b c", "c", "a b", "b"])?;
+        assert_eq!(not_phrase_docs(&index, &["a", "b"])?, vec![0, 1, 2, 4, 6]);
+        Ok(())
+    }
+
+    // Once the phrase scorer is exhausted, every later probe has a target below `TERMINATED`.
+    #[test]
+    pub fn test_must_not_phrase_after_last_match() -> crate::Result<()> {
+        let index = create_index(&["a b", "a", "a b", "c", "c"])?;
+        assert_eq!(not_phrase_docs(&index, &["a", "b"])?, vec![1, 3, 4]);
+        Ok(())
+    }
+
+    #[test]
+    pub fn test_phrase_scorer_seek_danger_below_current_doc() -> crate::Result<()> {
+        use crate::docset::{DocSet, SeekDangerResult};
+        let index = create_index(&["a c", "b a", "a c b", "a b c", "c", "a b"])?;
+        let text_field = index.schema().get_field("text").unwrap();
+        let searcher = index.reader()?.searcher();
+        let phrase_query = PhraseQuery::new(vec![
+            Term::from_field_text(text_field, "a"),
+            Term::from_field_text(text_field, "b"),
+        ]);
+        let phrase_weight =
+            phrase_query.phrase_weight(EnableScoring::disabled_from_schema(searcher.schema()))?;
+        let mut phrase_scorer = phrase_weight
+            .phrase_scorer(searcher.segment_reader(0u32), 1.0)?
+            .unwrap();
+        assert_eq!(phrase_scorer.doc(), 3);
+        assert_eq!(
+            phrase_scorer.seek_danger(0),
+            SeekDangerResult::SeekLowerBound(3)
+        );
+        assert_eq!(phrase_scorer.seek_danger(3), SeekDangerResult::Found);
+        assert_eq!(
+            phrase_scorer.seek_danger(4),
+            SeekDangerResult::SeekLowerBound(5)
+        );
+        assert_eq!(phrase_scorer.seek_danger(5), SeekDangerResult::Found);
+        assert_eq!(phrase_scorer.advance(), TERMINATED);
+        assert_eq!(
+            phrase_scorer.seek_danger(6),
+            SeekDangerResult::SeekLowerBound(TERMINATED)
+        );
+        Ok(())
+    }
 }

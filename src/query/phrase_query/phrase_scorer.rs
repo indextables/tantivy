@@ -531,12 +531,15 @@ impl<TPostings: Postings> DocSet for PhraseScorer<TPostings> {
     }
 
     fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
-        debug_assert!(
-            target >= self.doc(),
-            "target ({}) should be greater than or equal to doc ({})",
-            target,
-            self.doc()
-        );
+        // `seek_danger` targets only increase across consecutive calls, but nothing orders the
+        // first target against the current doc: `PhraseScorer::new` already advanced to the first
+        // phrase match, and `Exclude` probes its exclusion set from the first doc of the docset it
+        // filters. A doc past the target is a valid lower bound (as in the default
+        // implementation of `DocSet::seek_danger`), and so is `TERMINATED`.
+        let doc = self.doc();
+        if target < doc {
+            return SeekDangerResult::SeekLowerBound(doc);
+        }
         let seek_res = self.intersection_docset.seek_danger(target);
         if seek_res != SeekDangerResult::Found {
             return seek_res;
