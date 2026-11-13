@@ -332,6 +332,14 @@ fn invalid_input_is_refused() {
         ["a", "b"],
         vec![0, 2]
     )));
+    // A `Str` value must be valid UTF-8; a `Bytes` value need not.
+    let not_utf8: [&[u8]; 2] = [b"a", b"\xff"];
+    assert!(invalid(writer.record_dictionary_column(
+        "c",
+        ColumnType::Str,
+        not_utf8,
+        vec![0]
+    )));
     // Nothing was recorded by the refused calls.
     assert_eq!(
         serialize(&mut writer, 0),
@@ -369,6 +377,9 @@ fn invalid_input_is_refused() {
         .record_dictionary_column("c", ColumnType::Bytes, ["a"], vec![0])
         .unwrap();
     writer.record_bytes(0, "d", b"a");
+    writer
+        .record_dictionary_column("e", ColumnType::Bytes, not_utf8, vec![1])
+        .unwrap();
     writer.serialize(1, &mut Vec::new()).unwrap();
 }
 

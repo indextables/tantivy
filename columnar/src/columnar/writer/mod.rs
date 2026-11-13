@@ -116,6 +116,7 @@ impl ColumnarWriter {
                 .iter()
                 .map(|dict| dict.mem_usage())
                 .sum::<usize>()
+            + self.dictionary_columns.capacity() * std::mem::size_of::<DictionaryColumn>()
             + self
                 .dictionary_columns
                 .iter()
@@ -307,14 +308,17 @@ impl ColumnarWriter {
     /// value.
     ///
     /// Unlike [`Self::record_str`] and [`Self::record_bytes`], this does not hash, compare or
-    /// copy any value per row: a row costs one `u32`. The serialized column is identical to the
+    /// copy any value per row: the writer holds the caller's `row_ordinals` (4 bytes per row) and
+    /// the dictionary, and serializing adds no per-row buffer (only the per-block metadata of the
+    /// optional index and of the column value codecs). The serialized column is identical to the
     /// one obtained by recording the same values row by row with `record_str` (for
     /// `ColumnType::Str`) or `record_bytes` (for `ColumnType::Bytes`). In particular, a dictionary
     /// value that no row refers to is left out of the serialized column.
     ///
     /// Returns an `InvalidInput` error, and records nothing, if `column_type` is neither `Str`
-    /// nor `Bytes`, if `sorted_values` is not strictly increasing or holds `u32::MAX` values or
-    /// more, or if an ordinal is neither `NULL_ORDINAL` nor smaller than the number of values.
+    /// nor `Bytes`, if a value of a `Str` column is not valid UTF-8, if `sorted_values` is not
+    /// strictly increasing or holds `u32::MAX` values or more, or if an ordinal is neither
+    /// `NULL_ORDINAL` nor smaller than the number of values.
     ///
     /// [`Self::serialize`] returns an `InvalidInput` error if `row_ordinals` is longer than the
     /// number of rows, or if a column of the same name and type is also recorded by this method,
@@ -354,6 +358,12 @@ impl ColumnarWriter {
         for value in sorted_values {
             let value = value.as_ref();
             let start = value_bytes.len();
+            if column_type == ColumnType::Str && std::str::from_utf8(value).is_err() {
+                return Err(invalid_input(format!(
+                    "dictionary column `{column_name}`: the value at ordinal {} is not valid UTF-8",
+                    value_ends.len()
+                )));
+            }
             if !value_ends.is_empty() && value <= &value_bytes[previous_start..start] {
                 return Err(invalid_input(format!(
                     "dictionary column `{column_name}`: the values are not strictly increasing at \
