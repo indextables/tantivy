@@ -11,6 +11,7 @@ pub(crate) use column_writers::CompatibleNumericalTypes;
 use common::CountingWriter;
 use common::json_path_writer::JSON_END_OF_PATH;
 pub(crate) use serializer::ColumnarSerializer;
+use sstable::SSTable;
 use stacker::{Addr, ArenaHashMap, MemoryArena};
 
 use crate::column_index::{SerializableColumnIndex, SerializableOptionalIndex};
@@ -21,6 +22,7 @@ use crate::columnar::writer::column_writers::{
 };
 use crate::columnar::writer::value_index::{IndexBuilder, PreallocatedIndexBuilders};
 use crate::dictionary::{DictionaryBuilder, TermIdMapping, UnorderedId};
+use crate::iterable::Iterable;
 use crate::value::{Coerce, NumericalType, NumericalValue};
 use crate::{Cardinality, RowId};
 
@@ -57,7 +59,47 @@ pub struct ColumnarWriter {
     arena: MemoryArena,
     // Dictionaries used to store dictionary-encoded values.
     dictionaries: Vec<DictionaryBuilder>,
+    // `Str` and `Bytes` columns recorded whole, from a sorted dictionary and row ordinals.
+    dictionary_columns: Vec<DictionaryColumn>,
     buffers: SpareBuffers,
+}
+
+/// A `Str` or `Bytes` column recorded with [`ColumnarWriter::record_dictionary_column`].
+struct DictionaryColumn {
+    column_name: Vec<u8>,
+    column_type: ColumnType,
+    // The dictionary values, concatenated in order, and the end offset of each.
+    value_bytes: Vec<u8>,
+    value_ends: Vec<usize>,
+    // For each row, the ordinal of its value in the dictionary, or `NULL_ORDINAL`.
+    row_ordinals: Vec<u32>,
+}
+
+impl DictionaryColumn {
+    fn value(&self, ord: usize) -> &[u8] {
+        let start = if ord == 0 {
+            0
+        } else {
+            self.value_ends[ord - 1]
+        };
+        &self.value_bytes[start..self.value_ends[ord]]
+    }
+
+    fn mem_usage(&self) -> usize {
+        self.column_name.capacity()
+            + self.value_bytes.capacity()
+            + self.value_ends.capacity() * std::mem::size_of::<usize>()
+            + self.row_ordinals.capacity() * std::mem::size_of::<u32>()
+    }
+}
+
+/// Where `ColumnarWriter::serialize` finds the data of a column.
+#[derive(Clone, Copy)]
+enum ColumnSource {
+    // A column writer, at this address in the hash map of its type.
+    Recorded(Addr),
+    // A column of `ColumnarWriter::dictionary_columns`, at this index.
+    Dictionary(usize),
 }
 
 impl ColumnarWriter {
@@ -74,7 +116,16 @@ impl ColumnarWriter {
                 .iter()
                 .map(|dict| dict.mem_usage())
                 .sum::<usize>()
+            + self
+                .dictionary_columns
+                .iter()
+                .map(|column| column.mem_usage())
+                .sum::<usize>()
     }
+
+    /// The ordinal standing for a row without a value in
+    /// [`ColumnarWriter::record_dictionary_column`].
+    pub const NULL_ORDINAL: u32 = u32::MAX;
 
     /// Records a column type. This is useful to bypass the coercion process,
     /// makes sure the empty is present in the resulting columnar, or set
@@ -246,54 +297,203 @@ impl ColumnarWriter {
             },
         );
     }
+
+    /// Records a whole `Str` or `Bytes` column at once, from its dictionary of values and the
+    /// dictionary ordinal of each row's value.
+    ///
+    /// `sorted_values` must be strictly increasing in byte order. `row_ordinals[row]` is the
+    /// ordinal in `sorted_values` of the value of row `row`, or [`Self::NULL_ORDINAL`] if the row
+    /// has no value. Rows past the end of `row_ordinals` have no value. Each row has at most one
+    /// value.
+    ///
+    /// Unlike [`Self::record_str`] and [`Self::record_bytes`], this does not hash, compare or
+    /// copy any value per row: a row costs one `u32`. The serialized column is identical to the
+    /// one obtained by recording the same values row by row with `record_str` (for
+    /// `ColumnType::Str`) or `record_bytes` (for `ColumnType::Bytes`). In particular, a dictionary
+    /// value that no row refers to is left out of the serialized column.
+    ///
+    /// Returns an `InvalidInput` error, and records nothing, if `column_type` is neither `Str`
+    /// nor `Bytes`, if `sorted_values` is not strictly increasing or holds `u32::MAX` values or
+    /// more, or if an ordinal is neither `NULL_ORDINAL` nor smaller than the number of values.
+    ///
+    /// [`Self::serialize`] returns an `InvalidInput` error if `row_ordinals` is longer than the
+    /// number of rows, or if a column of the same name and type is also recorded by this method,
+    /// `record_str`, `record_bytes` or `record_column_type`.
+    ///
+    /// ```rust
+    /// use tantivy_columnar::{ColumnType, ColumnarWriter};
+    ///
+    /// let mut columnar_writer = ColumnarWriter::default();
+    /// columnar_writer
+    ///     .record_dictionary_column(
+    ///         "color",
+    ///         ColumnType::Str,
+    ///         ["blue", "red"],
+    ///         vec![1, 0, ColumnarWriter::NULL_ORDINAL, 1],
+    ///     )
+    ///     .unwrap();
+    /// let mut wrt: Vec<u8> = Vec::new();
+    /// columnar_writer.serialize(4u32, &mut wrt).unwrap();
+    /// ```
+    pub fn record_dictionary_column<V: AsRef<[u8]>>(
+        &mut self,
+        column_name: &str,
+        column_type: ColumnType,
+        sorted_values: impl IntoIterator<Item = V>,
+        row_ordinals: Vec<u32>,
+    ) -> io::Result<()> {
+        if column_type != ColumnType::Str && column_type != ColumnType::Bytes {
+            return Err(invalid_input(format!(
+                "dictionary column `{column_name}` must be of type Str or Bytes, not \
+                 {column_type:?}"
+            )));
+        }
+        let mut value_bytes: Vec<u8> = Vec::new();
+        let mut value_ends: Vec<usize> = Vec::new();
+        let mut previous_start = 0;
+        for value in sorted_values {
+            let value = value.as_ref();
+            let start = value_bytes.len();
+            if !value_ends.is_empty() && value <= &value_bytes[previous_start..start] {
+                return Err(invalid_input(format!(
+                    "dictionary column `{column_name}`: the values are not strictly increasing at \
+                     ordinal {}",
+                    value_ends.len()
+                )));
+            }
+            value_bytes.extend_from_slice(value);
+            value_ends.push(value_bytes.len());
+            previous_start = start;
+        }
+        let num_values = value_ends.len();
+        if num_values >= Self::NULL_ORDINAL as usize {
+            return Err(invalid_input(format!(
+                "dictionary column `{column_name}` has {num_values} values; at most {} are allowed",
+                Self::NULL_ORDINAL - 1
+            )));
+        }
+        if let Some(row) = row_ordinals
+            .iter()
+            .position(|&ord| ord != Self::NULL_ORDINAL && ord as usize >= num_values)
+        {
+            return Err(invalid_input(format!(
+                "dictionary column `{column_name}`: row {row} has ordinal {}, but the dictionary \
+                 has {num_values} values",
+                row_ordinals[row]
+            )));
+        }
+        self.dictionary_columns.push(DictionaryColumn {
+            column_name: column_name.as_bytes().to_vec(),
+            column_type,
+            value_bytes,
+            value_ends,
+            row_ordinals,
+        });
+        Ok(())
+    }
+
     pub fn serialize(&mut self, num_docs: RowId, wrt: &mut dyn io::Write) -> io::Result<()> {
         let mut serializer = ColumnarSerializer::new(wrt);
 
-        let mut columns: Vec<(&[u8], ColumnType, Addr)> = self
+        let mut columns: Vec<(&[u8], ColumnType, ColumnSource)> = self
             .numerical_field_hash_map
             .iter()
             .map(|(column_name, addr)| {
                 let numerical_column_writer: NumericalColumnWriter =
                     self.numerical_field_hash_map.read(addr);
                 let column_type = numerical_column_writer.numerical_type().into();
-                (column_name, column_type, addr)
+                (column_name, column_type, ColumnSource::Recorded(addr))
             })
             .collect();
-        columns.extend(
-            self.bytes_field_hash_map
-                .iter()
-                .map(|(column_name, addr)| (column_name, ColumnType::Bytes, addr)),
-        );
-        columns.extend(
-            self.str_field_hash_map
-                .iter()
-                .map(|(column_name, addr)| (column_name, ColumnType::Str, addr)),
-        );
-        columns.extend(
-            self.bool_field_hash_map
-                .iter()
-                .map(|(column_name, addr)| (column_name, ColumnType::Bool, addr)),
-        );
+        columns.extend(self.bytes_field_hash_map.iter().map(|(column_name, addr)| {
+            (column_name, ColumnType::Bytes, ColumnSource::Recorded(addr))
+        }));
+        columns.extend(self.str_field_hash_map.iter().map(|(column_name, addr)| {
+            (column_name, ColumnType::Str, ColumnSource::Recorded(addr))
+        }));
+        columns.extend(self.bool_field_hash_map.iter().map(|(column_name, addr)| {
+            (column_name, ColumnType::Bool, ColumnSource::Recorded(addr))
+        }));
         columns.extend(
             self.ip_addr_field_hash_map
                 .iter()
-                .map(|(column_name, addr)| (column_name, ColumnType::IpAddr, addr)),
+                .map(|(column_name, addr)| {
+                    (
+                        column_name,
+                        ColumnType::IpAddr,
+                        ColumnSource::Recorded(addr),
+                    )
+                }),
         );
         columns.extend(
             self.datetime_field_hash_map
                 .iter()
-                .map(|(column_name, addr)| (column_name, ColumnType::DateTime, addr)),
+                .map(|(column_name, addr)| {
+                    (
+                        column_name,
+                        ColumnType::DateTime,
+                        ColumnSource::Recorded(addr),
+                    )
+                }),
+        );
+        columns.extend(
+            self.dictionary_columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| {
+                    (
+                        &column.column_name[..],
+                        column.column_type,
+                        ColumnSource::Dictionary(index),
+                    )
+                }),
         );
         columns.sort_unstable_by_key(|(column_name, col_type, _)| (*column_name, *col_type));
+        // Only a dictionary column can share its name and type with another column.
+        if let Some(pair) = columns
+            .windows(2)
+            .find(|pair| (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1))
+        {
+            return Err(invalid_input(format!(
+                "column `{}` of type {:?} is recorded twice",
+                String::from_utf8_lossy(pair[0].0),
+                pair[0].1
+            )));
+        }
+        if let Some(column) = self
+            .dictionary_columns
+            .iter()
+            .find(|column| column.row_ordinals.len() > num_docs as usize)
+        {
+            return Err(invalid_input(format!(
+                "dictionary column `{}` has {} row ordinals, more than the {num_docs} rows",
+                String::from_utf8_lossy(&column.column_name),
+                column.row_ordinals.len()
+            )));
+        }
         let (arena, buffers, dictionaries) = (&self.arena, &mut self.buffers, &self.dictionaries);
         let mut symbol_byte_buffer: Vec<u8> = Vec::new();
-        for (column_name, column_type, addr) in columns {
+        for (column_name, column_type, source) in columns {
             if column_name.contains(&JSON_END_OF_PATH) {
                 // Tantivy uses b'0' as a separator for nested fields in JSON.
                 // Column names with a b'0' are not simply ignored by the columnar (and the inverted
                 // index).
                 continue;
             }
+            let addr = match source {
+                ColumnSource::Recorded(addr) => addr,
+                ColumnSource::Dictionary(index) => {
+                    let mut column_serializer =
+                        serializer.start_serialize_column(column_name, column_type);
+                    serialize_dictionary_column(
+                        &self.dictionary_columns[index],
+                        num_docs,
+                        &mut column_serializer,
+                    )?;
+                    column_serializer.finalize()?;
+                    continue;
+                }
+            };
             match column_type {
                 ColumnType::Bool => {
                     let column_writer: ColumnWriter = self.bool_field_hash_map.read(addr);
@@ -431,6 +631,91 @@ fn serialize_bytes_or_str_column(
         u64_values,
         &mut wrt,
     )?;
+    wrt.write_all(&dictionary_num_bytes.to_le_bytes()[..])?;
+    Ok(())
+}
+
+fn invalid_input(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// The rows of a dictionary column that have a value.
+struct NonNullRows<'a>(&'a [u32]);
+
+impl Iterable<RowId> for NonNullRows<'_> {
+    fn boxed_iter(&self) -> Box<dyn Iterator<Item = RowId> + '_> {
+        Box::new(
+            self.0
+                .iter()
+                .enumerate()
+                .filter(|(_, ord)| **ord != ColumnarWriter::NULL_ORDINAL)
+                .map(|(row, _)| row as RowId),
+        )
+    }
+}
+
+/// The serialized-dictionary ordinal of the value of each row of a dictionary column that has
+/// a value.
+struct SerializedOrdinals<'a> {
+    row_ordinals: &'a [u32],
+    serialized_ord: &'a [u32],
+}
+
+impl Iterable<u64> for SerializedOrdinals<'_> {
+    fn boxed_iter(&self) -> Box<dyn Iterator<Item = u64> + '_> {
+        Box::new(
+            self.row_ordinals
+                .iter()
+                .filter(|ord| **ord != ColumnarWriter::NULL_ORDINAL)
+                .map(|ord| self.serialized_ord[*ord as usize] as u64),
+        )
+    }
+}
+
+// Serializes a column recorded with `record_dictionary_column` in the layout of
+// `serialize_bytes_or_str_column`.
+fn serialize_dictionary_column(
+    column: &DictionaryColumn,
+    num_rows: RowId,
+    wrt: impl io::Write,
+) -> io::Result<()> {
+    const UNREFERENCED: u32 = ColumnarWriter::NULL_ORDINAL;
+    // Maps each dictionary ordinal to the ordinal of its value in the serialized dictionary,
+    // which holds only the values some row refers to.
+    let mut serialized_ord: Vec<u32> = vec![UNREFERENCED; column.value_ends.len()];
+    let mut num_non_null_rows: usize = 0;
+    for &ord in &column.row_ordinals {
+        if ord != ColumnarWriter::NULL_ORDINAL {
+            serialized_ord[ord as usize] = 0;
+            num_non_null_rows += 1;
+        }
+    }
+    let mut counting_writer = CountingWriter::wrap(wrt);
+    let mut sstable_builder = sstable::VoidSSTable::writer(&mut counting_writer);
+    let mut next_ord: u32 = 0;
+    for (ord, slot) in serialized_ord.iter_mut().enumerate() {
+        if *slot != UNREFERENCED {
+            sstable_builder.insert(column.value(ord), &())?;
+            *slot = next_ord;
+            next_ord += 1;
+        }
+    }
+    sstable_builder.finish()?;
+    let dictionary_num_bytes: u32 = counting_writer.written_bytes() as u32;
+    let mut wrt = counting_writer.finish();
+    let column_index = if num_non_null_rows == num_rows as usize {
+        SerializableColumnIndex::Full
+    } else {
+        SerializableColumnIndex::Optional(SerializableOptionalIndex {
+            non_null_row_ids: Box::new(NonNullRows(&column.row_ordinals)),
+            num_rows,
+        })
+    };
+    let values = SerializedOrdinals {
+        row_ordinals: &column.row_ordinals,
+        serialized_ord: &serialized_ord,
+    };
+    crate::column::serialize_column_mappable_to_u64(column_index, &values, &mut wrt)?;
     wrt.write_all(&dictionary_num_bytes.to_le_bytes()[..])?;
     Ok(())
 }
