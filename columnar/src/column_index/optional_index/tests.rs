@@ -223,3 +223,51 @@ fn test_optional_index_for_tests() {
     assert!(!optional_index.contains(3));
     assert_eq!(optional_index.num_docs(), 4);
 }
+
+#[test]
+fn replay_serialization_matches_legacy_block_layout() {
+    use std::collections::BTreeMap;
+    use std::io::Write;
+
+    // Independent materialized oracle for the pre-FORK-4 layout. Comparing only the
+    // two public writers would miss a format regression in their shared index codec.
+    for num_rows in [0, 1, 65_535, 65_536, 65_537, 131_073] {
+        for stride in [1, 2, 10, 17, 4096] {
+            let rows: Vec<u32> = (0..num_rows).step_by(stride).collect();
+            let mut blocks: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+            for &row in &rows {
+                let addr = row_addr_from_row_id(row);
+                blocks
+                    .entry(addr.block_id)
+                    .or_default()
+                    .push(addr.in_block_row_id);
+            }
+            let mut expected = Vec::new();
+            VInt(num_rows as u64).serialize(&mut expected).unwrap();
+            for rows in blocks.values() {
+                if is_sparse(rows.len() as u32) {
+                    SparseBlockCodec::serialize(rows.iter().copied(), &mut expected).unwrap();
+                } else {
+                    DenseBlockCodec::serialize(rows.iter().copied(), &mut expected).unwrap();
+                }
+            }
+            for (&block_id, rows) in &blocks {
+                expected
+                    .write_all(
+                        &SerializedBlockMeta {
+                            block_id,
+                            num_non_null_rows: rows.len() as u32,
+                        }
+                        .to_bytes(),
+                    )
+                    .unwrap();
+            }
+            expected
+                .write_all(&(blocks.len() as u16).to_le_bytes())
+                .unwrap();
+            let mut actual = Vec::new();
+            serialize_optional_index(&&rows[..], num_rows, &mut actual).unwrap();
+            assert_eq!(actual, expected, "rows={num_rows}, stride={stride}");
+        }
+    }
+}
