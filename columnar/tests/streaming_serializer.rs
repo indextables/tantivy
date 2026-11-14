@@ -8,7 +8,7 @@ use tantivy_columnar::column_index::{
 };
 use tantivy_columnar::{
     ColumnType, ColumnarReader, ColumnarSerializer, ColumnarWriter, DateTime, DictionaryValues,
-    ScratchBudget, ScratchOwner,
+    DynamicColumn, ScratchBudget, ScratchOwner, StrColumn,
 };
 
 #[derive(Default)]
@@ -86,6 +86,26 @@ fn check_dictionary(values: DictionaryValues<'_>, keys: &[u32]) {
     );
     check_existing(&expected, keys.len() as u32);
 }
+#[test]
+fn existing_str_rejects_invalid_utf8_before_emitting_column() {
+    let expected = oracle("field", DictionaryValues::Bytes(&[b"\xff"]), &[0]);
+    // The same dictionary remains valid when copied as Bytes.
+    check_existing(&expected, 1);
+    let reader = ColumnarReader::open(expected).unwrap();
+    let column = reader.list_columns().unwrap()[0].1.open().unwrap();
+    let DynamicColumn::Bytes(bytes) = column else {
+        panic!("expected a Bytes column");
+    };
+    let column = DynamicColumn::Str(StrColumn::wrap(bytes));
+    let mut output = Vec::new();
+    let mut serializer =
+        ColumnarSerializer::try_new(&mut output, Arc::new(Budget::default())).unwrap();
+    let result = serializer.write_existing_column("field", &column);
+    drop(serializer);
+    assert!(result.is_err(), "invalid UTF-8 must be rejected");
+    assert!(output.is_empty(), "rejection must precede column emission");
+}
+
 fn check_existing(expected: &[u8], rows: u32) {
     let reader = ColumnarReader::open(expected.to_vec()).unwrap();
     let mut actual = Vec::new();

@@ -314,6 +314,10 @@ impl<W: Write> ColumnarSerializer<W> {
         let mut preflight = col.dictionary().stream()?;
         let mut key_bytes = 0usize;
         while preflight.advance() {
+            if ty == ColumnType::Str {
+                std::str::from_utf8(preflight.key())
+                    .map_err(|_| invalid("invalid UTF-8 string dictionary key"))?;
+            }
             key_bytes = crate::scratch::checked_bound(key_bytes, preflight.key().len(), 1)?;
         }
         drop(preflight);
