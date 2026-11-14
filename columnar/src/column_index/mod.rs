@@ -11,7 +11,7 @@ mod serialize;
 use std::ops::Range;
 
 pub use merge::merge_column_index;
-pub(crate) use multivalued_index::SerializableMultivalueIndex;
+pub use multivalued_index::SerializableMultivalueIndex;
 pub use optional_index::{OptionalIndex, Set};
 pub use serialize::{
     SerializableColumnIndex, SerializableOptionalIndex, open_column_index, serialize_column_index,

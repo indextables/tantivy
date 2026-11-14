@@ -335,16 +335,6 @@ enum Block<'a> {
     Sparse(SparseBlock<'a>),
 }
 
-fn serialize_optional_index_block(block_els: &[u16], out: &mut impl io::Write) -> io::Result<()> {
-    let is_sparse = is_sparse(block_els.len() as u32);
-    if is_sparse {
-        SparseBlockCodec::serialize(block_els.iter().copied(), out)?;
-    } else {
-        DenseBlockCodec::serialize(block_els.iter().copied(), out)?;
-    }
-    Ok(())
-}
-
 pub fn serialize_optional_index<W: io::Write>(
     non_null_rows: &dyn Iterable<RowId>,
     num_rows: RowId,
@@ -352,49 +342,52 @@ pub fn serialize_optional_index<W: io::Write>(
 ) -> io::Result<()> {
     VInt(num_rows as u64).serialize(output)?;
 
-    let mut rows_it = non_null_rows.boxed_iter();
-    let mut block_metadata: Vec<SerializedBlockMeta> = Vec::new();
-    let mut current_block = Vec::new();
-
-    // This if-statement for the first element ensures that
-    // `block_metadata` is not empty in the loop below.
-    let Some(idx) = rows_it.next() else {
-        output.write_all(&0u16.to_le_bytes())?;
-        return Ok(());
-    };
-
-    let row_addr = row_addr_from_row_id(idx);
-
-    let mut current_block_id = row_addr.block_id;
-    current_block.push(row_addr.in_block_row_id);
-
-    for idx in rows_it {
-        let value_addr = row_addr_from_row_id(idx);
-        if current_block_id != value_addr.block_id {
-            serialize_optional_index_block(&current_block[..], output)?;
-            block_metadata.push(SerializedBlockMeta {
-                block_id: current_block_id,
-                num_non_null_rows: current_block.len() as u32,
-            });
-            current_block.clear();
-            current_block_id = value_addr.block_id;
+    // Count a block on one replay, then encode the same block on another. Neither
+    // row IDs nor the directory need to be materialized.
+    let mut counts = non_null_rows.boxed_iter().peekable();
+    let mut values = non_null_rows.boxed_iter();
+    let mut num_blocks = 0u16;
+    while let Some(first) = counts.next() {
+        let block_id = row_addr_from_row_id(first).block_id;
+        let mut count = 1usize;
+        while counts
+            .peek()
+            .is_some_and(|&row| row_addr_from_row_id(row).block_id == block_id)
+        {
+            counts.next();
+            count += 1;
         }
-        current_block.push(value_addr.in_block_row_id);
+        let block_values = values
+            .by_ref()
+            .take(count)
+            .map(|row| row_addr_from_row_id(row).in_block_row_id);
+        if is_sparse(count as u32) {
+            SparseBlockCodec::serialize(block_values, &mut *output)?;
+        } else {
+            DenseBlockCodec::serialize(block_values, &mut *output)?;
+        }
+        num_blocks = num_blocks.wrapping_add(1);
     }
-
-    // handle last block
-    serialize_optional_index_block(&current_block[..], output)?;
-
-    block_metadata.push(SerializedBlockMeta {
-        block_id: current_block_id,
-        num_non_null_rows: current_block.len() as u32,
-    });
-
-    for block in &block_metadata {
-        output.write_all(&block.to_bytes())?;
+    let mut rows = non_null_rows.boxed_iter().peekable();
+    while let Some(first) = rows.next() {
+        let block_id = row_addr_from_row_id(first).block_id;
+        let mut count = 1;
+        while rows
+            .peek()
+            .is_some_and(|&row| row_addr_from_row_id(row).block_id == block_id)
+        {
+            rows.next();
+            count += 1;
+        }
+        output.write_all(
+            &SerializedBlockMeta {
+                block_id,
+                num_non_null_rows: count,
+            }
+            .to_bytes(),
+        )?;
     }
-
-    output.write_all((block_metadata.len() as u16).to_le_bytes().as_ref())?;
+    output.write_all(&num_blocks.to_le_bytes())?;
 
     Ok(())
 }

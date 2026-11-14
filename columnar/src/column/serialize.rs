@@ -27,7 +27,7 @@ pub fn serialize_column_mappable_to_u128<T: MonotonicallyMappableToU128>(
 
 pub fn serialize_column_mappable_to_u64<T: MonotonicallyMappableToU64>(
     column_index: SerializableColumnIndex<'_>,
-    column_values: &impl Iterable<T>,
+    column_values: &dyn Iterable<T>,
     output: &mut impl Write,
 ) -> io::Result<()> {
     let column_index_num_bytes = serialize_column_index(column_index, output)?;

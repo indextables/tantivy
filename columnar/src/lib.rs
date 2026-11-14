@@ -32,8 +32,10 @@ mod columnar;
 mod dictionary;
 mod dynamic_column;
 pub mod iterable;
+mod scratch;
 pub(crate) mod utils;
 mod value;
+pub use scratch::{ScratchBudget, ScratchOwner};
 
 pub use block_accessor::ColumnBlockAccessor;
 pub use column::{BytesColumn, Column, StrColumn};
@@ -42,8 +44,9 @@ pub use column_values::{
     ColumnValues, EmptyColumnValues, MonotonicallyMappableToU64, MonotonicallyMappableToU128,
 };
 pub use columnar::{
-    CURRENT_VERSION, ColumnType, ColumnarReader, ColumnarWriter, HasAssociatedColumnType,
-    MergeRowOrder, ShuffleMergeOrder, StackMergeOrder, Version, merge_columnar,
+    CURRENT_VERSION, ColumnType, ColumnarReader, ColumnarSerializer, ColumnarWriter,
+    DictionaryValues, HasAssociatedColumnType, MergeRowOrder, ShuffleMergeOrder, StackMergeOrder,
+    Version, merge_columnar,
 };
 use sstable::VoidSSTable;
 pub use value::{NumericalType, NumericalValue};

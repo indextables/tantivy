@@ -250,6 +250,18 @@ where
         }
     }
 
+    /// Creates a writer without preallocating key, block, or output buffers. Encoding
+    /// and block boundaries are identical to `new`; memory grows with inserted keys.
+    pub fn new_unbuffered(wrt: W) -> Self {
+        Writer {
+            previous_key: Vec::new(),
+            num_terms: 0,
+            index_builder: SSTableIndexBuilder::default(),
+            delta_writer: DeltaWriter::new_unbuffered(wrt),
+            first_ordinal_of_the_block: 0,
+        }
+    }
+
     /// Set the target block length.
     ///
     /// The delta part of a block will generally be slightly larger than the requested `block_len`,

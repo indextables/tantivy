@@ -85,7 +85,7 @@ pub struct LinearCodecEstimator {
 impl Default for LinearCodecEstimator {
     fn default() -> LinearCodecEstimator {
         LinearCodecEstimator {
-            block: Vec::with_capacity(LINE_ESTIMATION_BLOCK_LEN),
+            block: Vec::new(),
             line: None,
             row_id: 0,
             min_deviation: u64::MAX,

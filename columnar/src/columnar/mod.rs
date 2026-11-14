@@ -10,4 +10,4 @@ pub use format_version::{CURRENT_VERSION, Version};
 pub(crate) use merge::ColumnTypeCategory;
 pub use merge::{MergeRowOrder, ShuffleMergeOrder, StackMergeOrder, merge_columnar};
 pub use reader::ColumnarReader;
-pub use writer::ColumnarWriter;
+pub use writer::{ColumnarSerializer, ColumnarWriter, DictionaryValues};
