@@ -31,6 +31,8 @@ use crate::schema::Type;
 use crate::DateTime;
 
 mod alive_bitset;
+#[cfg(test)]
+mod appending_tests;
 mod error;
 mod facet_reader;
 mod readers;
