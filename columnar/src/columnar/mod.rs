@@ -1,10 +1,14 @@
+mod base_directory;
 mod column_type;
+mod footer;
 mod format_version;
 mod merge;
 mod reader;
 mod writer;
 
+pub use base_directory::BaseDirectoryStream;
 pub use column_type::{ColumnType, HasAssociatedColumnType};
+pub use footer::ColumnarFooter;
 pub use format_version::{CURRENT_VERSION, Version};
 #[cfg(test)]
 pub(crate) use merge::ColumnTypeCategory;

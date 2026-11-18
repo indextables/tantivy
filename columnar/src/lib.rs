@@ -44,7 +44,8 @@ pub use column_values::{
     ColumnValues, EmptyColumnValues, MonotonicallyMappableToU64, MonotonicallyMappableToU128,
 };
 pub use columnar::{
-    CURRENT_VERSION, ColumnType, ColumnarReader, ColumnarSerializer, ColumnarWriter,
+    BaseDirectoryStream, CURRENT_VERSION, ColumnType, ColumnarFooter, ColumnarReader,
+    ColumnarSerializer, ColumnarWriter,
     DictionaryValues, HasAssociatedColumnType, MergeRowOrder, ShuffleMergeOrder, StackMergeOrder,
     Version, merge_columnar,
 };

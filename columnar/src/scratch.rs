@@ -13,6 +13,9 @@ pub enum ScratchOwner {
     /// Caller-owned output allocations. Capacity for future output and unfinished columns
     /// remain charged by the caller; only completed byte ranges may be excluded.
     Output,
+    /// Decoding an existing columnar file's directory: one block's decompression buffer, its
+    /// rebuilt key and its decoded ranges, and a small fixed handle.
+    BaseDirectory,
 }
 
 /// A caller's shared reservation ledger. The same ledger must charge caller-owned keys,
@@ -128,6 +131,27 @@ pub(crate) fn sstable_bound(key_bytes: usize, entries: usize) -> io::Result<usiz
     };
     Ok(bound)
 }
+
+/// As [`sstable_bound`], for a directory that may hold a block per entry: its sstable index
+/// then always builds an FST, and each block adds index metadata.
+pub(crate) fn sstable_bound_block_per_entry(key_bytes: usize, entries: usize) -> io::Result<usize> {
+    let bound = if entries > 1 {
+        let encoded = checked_bound(key_bytes, entries, 21)?;
+        let bound = checked_bound(2 * 1024 * 1024, encoded, 128)?;
+        #[cfg(feature = "zstd-compression")]
+        let bound = if encoded > 2048 {
+            checked_bound(bound, 1, 32 * 1024 * 1024)?
+        } else {
+            bound
+        };
+        bound.max(sstable_bound(key_bytes, entries)?)
+    } else {
+        sstable_bound(key_bytes, entries)?
+    };
+    checked_bound(bound, entries, BLOCK_METADATA_NUM_BYTES)
+}
+// A block's index entry, its share of the index's growth, and its block address.
+const BLOCK_METADATA_NUM_BYTES: usize = 256;
 
 pub(crate) fn output_scope(budget: &Option<Arc<dyn ScratchBudget>>, id: u64) -> AllocationScope {
     if let Some(budget) = budget {
