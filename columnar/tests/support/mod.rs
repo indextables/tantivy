@@ -45,13 +45,19 @@ const EMPTY_OWNER: Owner = Owner {
     reserved: 0,
     live: 0,
 };
+// Live allocations, open-addressed by pointer: the FST builder's registry alone keeps up to
+// 20,000 small allocations live while it compiles a long key.
+const SLOTS: usize = 1 << 16;
+fn slot_of(pointer: usize) -> usize {
+    ((pointer >> 4) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize >> (usize::BITS - 16)
+}
 struct Tracker {
     active: bool,
     coverage: bool,
     live: usize,
     largest: usize,
     failed: Option<&'static str>,
-    allocations: [Allocation; 8192],
+    allocations: [Allocation; SLOTS],
     owners: [Owner; 256],
     stack: [u64; 32],
     depth: usize,
@@ -64,7 +70,7 @@ impl Tracker {
             live: 0,
             largest: 0,
             failed: None,
-            allocations: [EMPTY; 8192],
+            allocations: [EMPTY; SLOTS],
             owners: [EMPTY_OWNER; 256],
             stack: [0; 32],
             depth: 0,
@@ -73,6 +79,51 @@ impl Tracker {
     fn fail(&mut self, why: &'static str) {
         if self.failed.is_none() {
             self.failed = Some(why);
+        }
+    }
+    fn find(&self, pointer: usize) -> Option<usize> {
+        let mut i = slot_of(pointer);
+        for _ in 0..SLOTS {
+            match self.allocations[i].pointer {
+                0 => return None,
+                p if p == pointer => return Some(i),
+                _ => i = (i + 1) % SLOTS,
+            }
+        }
+        None
+    }
+    fn insert(&mut self, allocation: Allocation) -> bool {
+        let mut i = slot_of(allocation.pointer);
+        for _ in 0..SLOTS {
+            if self.allocations[i].pointer == 0 {
+                self.allocations[i] = allocation;
+                return true;
+            }
+            i = (i + 1) % SLOTS;
+        }
+        false
+    }
+    /// Empties slot `i`, shifting back the entries that probed past it.
+    fn remove(&mut self, mut i: usize) {
+        self.allocations[i] = EMPTY;
+        let mut j = i;
+        loop {
+            j = (j + 1) % SLOTS;
+            let pointer = self.allocations[j].pointer;
+            if pointer == 0 {
+                return;
+            }
+            let home = slot_of(pointer);
+            let stays = if i <= j {
+                i < home && home <= j
+            } else {
+                i < home || home <= j
+            };
+            if !stays {
+                self.allocations[i] = self.allocations[j];
+                self.allocations[j] = EMPTY;
+                i = j;
+            }
         }
     }
     fn allocate(&mut self, pointer: usize, bytes: usize) {
@@ -85,9 +136,7 @@ impl Tracker {
         } else {
             self.stack[self.depth - 1]
         };
-        if let Some(slot) = self.allocations.iter_mut().find(|a| a.pointer == 0) {
-            *slot = Allocation { pointer, bytes, id };
-        } else {
+        if !self.insert(Allocation { pointer, bytes, id }) {
             self.fail("too many live allocations to track");
         }
         self.live += bytes;
@@ -107,9 +156,9 @@ impl Tracker {
         if !self.active {
             return;
         }
-        if let Some(slot) = self.allocations.iter_mut().find(|a| a.pointer == pointer) {
-            let allocation = *slot;
-            *slot = EMPTY;
+        if let Some(slot) = self.find(pointer) {
+            let allocation = self.allocations[slot];
+            self.remove(slot);
             self.live -= allocation.bytes;
             if self.coverage {
                 if let Some(owner) = self
@@ -151,9 +200,8 @@ unsafe impl GlobalAlloc for Allocator {
                 let mut t = t.borrow_mut();
                 if t.active && t.coverage {
                     // Charge old and new storage together, even for an in-place realloc.
-                    if let Some(allocation) = t.allocations.iter().find(|a| a.pointer == p as usize)
-                    {
-                        let id = allocation.id;
+                    if let Some(slot) = t.find(p as usize) {
+                        let id = t.allocations[slot].id;
                         if t.owners
                             .iter()
                             .any(|o| o.id == id && o.live + new_size > o.reserved)

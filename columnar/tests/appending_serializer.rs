@@ -12,7 +12,7 @@ use common::file_slice::FileSlice;
 use support::*;
 use tantivy_columnar::{
     ColumnType, ColumnarFooter, ColumnarReader, ColumnarSerializer, ColumnarWriter, DateTime,
-    DynamicColumn, ScratchBudget, ScratchOwner,
+    DictionaryValues, DynamicColumn, ScratchBudget, ScratchOwner,
 };
 
 const ROWS: u32 = 7;
@@ -721,22 +721,172 @@ fn impossible_base_blocks_are_refused_before_allocation() {
             io::ErrorKind::InvalidData,
         ));
     }
+    // A compressed block also reserves and allocates the decompression context.
+    #[cfg(feature = "zstd-compression")]
+    let context =
+        sstable::BudgetedBlockStream::<sstable::RangeSSTable>::decompression_context_num_bytes();
+    #[cfg(not(feature = "zstd-compression"))]
+    let context = 0;
     let (name, column) = one_new_column("z", ColumnType::U64);
     for (directory, kind) in cases {
         let base = assemble_columnar(&[0u8; 16], &directory, ROWS, 2);
         let budget = Arc::new(TrackedBudget::with_limits(&[(
             ScratchOwner::BaseDirectory,
-            16 * 1024,
+            16 * 1024 + context,
         )]));
         let columns = [(name.clone(), column.clone())];
         let measured = measure(false, || append(&base, &columns, budget.clone()));
         assert_kind(measured.result, kind);
         assert!(
-            measured.largest <= KIB_64,
+            measured.largest <= KIB_64.max(context),
             "allocated {} bytes",
             measured.largest
         );
         assert_eq!(budget.held(ScratchOwner::BaseDirectory), 0);
         assert_eq!(budget.total_held(), 0);
+    }
+}
+
+#[test]
+fn a_directory_and_footer_ending_past_u64_are_refused() {
+    let directory = directory_of(&[], 1);
+    let footer = ColumnarFooter::parse(&columnar_footer(directory.len() as u64, ROWS, 2)).unwrap();
+    let finalize_at = |base_len: u64| {
+        let budget = Arc::new(TrackedBudget::unlimited());
+        let mut output = Vec::new();
+        let serializer = ColumnarSerializer::try_new_appending(
+            &mut output,
+            budget.clone(),
+            &footer,
+            base_len,
+            OwnedBytes::new(directory.clone()),
+        )
+        .unwrap();
+        let result = serializer.finalize(ROWS);
+        assert_eq!(budget.total_held(), 0);
+        (result, output, budget.outputs())
+    };
+    let (result, output, _) = finalize_at(0);
+    result.unwrap();
+    let len = output.len() as u64;
+    // The output may end exactly at `u64::MAX`.
+    let (result, output, outputs) = finalize_at(u64::MAX - len);
+    result.unwrap();
+    assert_eq!(output.len() as u64, len);
+    assert_eq!(outputs, vec![(u64::MAX - len..u64::MAX, true)]);
+    for base_len in [u64::MAX - len + 1, u64::MAX - 1, u64::MAX] {
+        let (result, output, outputs) = finalize_at(base_len);
+        assert_kind(result, io::ErrorKind::InvalidData);
+        assert!(output.is_empty(), "nothing is written");
+        assert!(outputs.is_empty(), "no output range is reported");
+    }
+}
+
+// --- Long keys ---
+
+/// Key lengths around the doublings of the FST builder's unfinished-node stack, which holds a
+/// node per byte of the key it is adding plus one, from a capacity of 64; then a 1 MiB name.
+const LONG_KEY_LENS: [usize; 8] = [63, 64, 65, 65_535, 65_536, 65_537, 131_072, (1 << 20) + 2];
+
+/// A column name whose directory key (the name, `\0`, the type code) is `key_len` bytes.
+fn name_of_key_len(letter: char, key_len: usize) -> String {
+    std::iter::repeat_n(letter, key_len - 2).collect()
+}
+
+/// Runs `f` on a serializer writing into a presized output, with every allocation checked
+/// against its owner's reservation. Returns the output.
+fn covered(f: impl FnOnce(&mut Vec<u8>, Arc<TrackedBudget>) -> io::Result<()>) -> Vec<u8> {
+    let budget = Arc::new(TrackedBudget::unlimited());
+    let mut output = Vec::with_capacity(32 << 20);
+    let measured = measure(true, || f(&mut output, budget.clone()));
+    measured.result.unwrap();
+    assert_eq!(budget.total_held(), 0);
+    output
+}
+
+#[test]
+fn a_long_appended_name_fits_the_directory_reservation() {
+    // The base's column ends before its column data does: the appended column breaks the
+    // chain, so the directory has two blocks and builds an FST over their last keys.
+    let base = columnar(&[spec("a", ColumnType::U64, Card::Full, 1)], ROWS);
+    let parts = split_columnar(&base);
+    let column_data = [parts.column_data.clone(), vec![0; 16]].concat();
+    let base = assemble_columnar(&column_data, &parts.directory, ROWS, 2);
+    let parts = split_columnar(&base);
+    let footer = ColumnarFooter::parse(&parts.footer).unwrap();
+    // The writer stores names of at most 65,535 bytes: the column is written under the long
+    // name directly.
+    let column = one_new_column("x", ColumnType::U64).1;
+    for key_len in LONG_KEY_LENS {
+        let name = name_of_key_len('b', key_len);
+        let directory = OwnedBytes::new(parts.directory.clone());
+        let output = covered(|output, budget| {
+            let mut serializer = ColumnarSerializer::try_new_appending(
+                output,
+                budget,
+                &footer,
+                column_data.len() as u64,
+                directory,
+            )?;
+            serializer.write_existing_column(&name, &column)?;
+            serializer.finalize(ROWS)
+        });
+        let keys: Vec<usize> = directory_entries(&split_columnar(&output).directory)
+            .iter()
+            .map(|(key, _)| key.len())
+            .collect();
+        assert_eq!(keys, vec![3, key_len], "{key_len}");
+        assert_eq!(
+            directory_blocks(&split_columnar(&output).directory).len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn a_long_name_fits_the_directory_reservation() {
+    // The first key overflows its block, so the long key starts a second one.
+    let first = name_of_key_len('a', 5_000);
+    let column = one_new_column("x", ColumnType::U64).1;
+    for key_len in LONG_KEY_LENS {
+        let name = name_of_key_len('b', key_len);
+        let output = covered(|output, budget| {
+            let mut serializer = ColumnarSerializer::try_new(output, budget)?;
+            serializer.write_existing_column(&first, &column)?;
+            serializer.write_existing_column(&name, &column)?;
+            serializer.finalize(ROWS)
+        });
+        let directory = split_columnar(&output).directory;
+        assert_eq!(directory_entries(&directory).len(), 2);
+        assert_eq!(directory_blocks(&directory).len(), 2, "{key_len}");
+    }
+}
+
+#[test]
+fn a_long_dictionary_term_fits_the_dictionary_reservation() {
+    // The first term overflows its block, so the long term starts a second one.
+    let first = vec![b'a'; 5_000];
+    let ordinals: Vec<u32> = (0..ROWS).map(|row| row % 2).collect();
+    for term_len in LONG_KEY_LENS {
+        let term = vec![b'b'; term_len];
+        let terms: [&[u8]; 2] = [&first, &term];
+        let output = covered(|output, budget| {
+            let mut serializer = ColumnarSerializer::try_new(output, budget)?;
+            serializer.write_dictionary_column(
+                "d",
+                DictionaryValues::Bytes(&terms),
+                &&ordinals[..],
+                ROWS,
+            )?;
+            serializer.finalize(ROWS)
+        });
+        let reader = ColumnarReader::open(FileSlice::from(output)).unwrap();
+        let column = reader.read_columns("d").unwrap()[0].open().unwrap();
+        let DynamicColumn::Bytes(column) = column else {
+            panic!("a bytes column")
+        };
+        let mut read = Vec::new();
+        column.ord_to_bytes(1, &mut read).unwrap();
+        assert_eq!(read.len(), term_len);
     }
 }

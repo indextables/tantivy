@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::io;
 use std::io::Write;
+use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -65,6 +66,7 @@ pub struct ColumnarSerializer<W: io::Write> {
     // Keep this last: its storage owners above must be dropped before the reservation.
     directory_reservation: Reservation,
     directory_key_bytes: usize,
+    directory_max_key_len: usize,
     directory_entries: usize,
     poisoned: bool,
     expected_num_rows: Option<u32>,
@@ -95,6 +97,7 @@ impl<W: io::Write> ColumnarSerializer<W> {
             last_range_end: None,
             directory_reservation: Reservation::new(None, ScratchOwner::Directory),
             directory_key_bytes: 0,
+            directory_max_key_len: 0,
             directory_entries: 0,
             poisoned: false,
             expected_num_rows: None,
@@ -160,12 +163,33 @@ impl<W: io::Write> ColumnarSerializer<W> {
         Ok(serializer)
     }
 
-    fn directory_bound(&self, key_bytes: usize, entries: usize) -> io::Result<usize> {
+    fn directory_bound(
+        &self,
+        key_bytes: usize,
+        max_key_len: usize,
+        entries: usize,
+    ) -> io::Result<usize> {
         if self.appending {
-            sstable_bound_block_per_entry(key_bytes, entries)
+            sstable_bound_block_per_entry(key_bytes, max_key_len, entries)
         } else {
-            sstable_bound(key_bytes, entries)
+            sstable_bound(key_bytes, max_key_len, entries)
         }
+    }
+
+    /// Reserves the directory for one more entry whose key is `key_len` bytes.
+    fn grow_directory(&mut self, key_len: usize) -> io::Result<()> {
+        let key_bytes = checked_bound(self.directory_key_bytes, key_len, 1)?;
+        let max_key_len = self.directory_max_key_len.max(key_len);
+        let entries = checked_bound(self.directory_entries, 1, 1)?;
+        self.directory_reservation.grow(self.directory_bound(
+            key_bytes,
+            max_key_len,
+            entries,
+        )?)?;
+        self.directory_key_bytes = key_bytes;
+        self.directory_max_key_len = max_key_len;
+        self.directory_entries = entries;
+        Ok(())
     }
 
     /// Merges into the directory every base entry whose key precedes `before`, a new
@@ -214,11 +238,7 @@ impl<W: io::Write> ColumnarSerializer<W> {
                     Ordering::Greater => return Ok(true),
                 }
             }
-            let key_bytes = checked_bound(self.directory_key_bytes, base.key_bytes().len(), 1)?;
-            self.directory_reservation
-                .grow(self.directory_bound(key_bytes, self.directory_entries + 1)?)?;
-            self.directory_key_bytes = key_bytes;
-            self.directory_entries += 1;
+            self.grow_directory(base.key_bytes().len())?;
             insert_directory_entry(
                 &mut self.sstable_range,
                 &mut self.last_range_end,
@@ -266,12 +286,7 @@ impl<W: io::Write> ColumnarSerializer<W> {
             self.poisoned = true;
             self.insert_base_entries(Some((name.as_bytes(), ty.to_code())))?;
         }
-        let bytes = checked_bound(self.directory_key_bytes, name.len() + 2, 1)?;
-        self.directory_reservation
-            .grow(self.directory_bound(bytes, self.directory_entries + 1)?)?;
-        self.directory_key_bytes = bytes;
-        self.directory_entries += 1;
-        Ok(())
+        self.grow_directory(checked_bound(name.len(), 2, 1)?)
     }
 
     pub(super) fn reserve_validation(&self) -> io::Result<Reservation> {
@@ -292,10 +307,11 @@ impl<W: io::Write> ColumnarSerializer<W> {
     pub(super) fn reserve_dictionary(
         &self,
         key_bytes: usize,
+        max_key_len: usize,
         entries: usize,
     ) -> io::Result<Reservation> {
         let mut reservation = Reservation::new(self.scratch.clone(), ScratchOwner::DistinctValues);
-        let bound = checked_bound(sstable_bound(key_bytes, entries)?, entries, 8)?;
+        let bound = checked_bound(sstable_bound(key_bytes, max_key_len, entries)?, entries, 8)?;
         reservation.grow(bound)?;
         Ok(reservation)
     }
@@ -327,8 +343,11 @@ impl<W: io::Write> ColumnarSerializer<W> {
         }
         self.check_num_rows(num_rows)?;
         self.insert_base_entries(None)?;
-        self.directory_reservation
-            .grow(self.directory_bound(self.directory_key_bytes, self.directory_entries)?)?;
+        self.directory_reservation.grow(self.directory_bound(
+            self.directory_key_bytes,
+            self.directory_max_key_len,
+            self.directory_entries,
+        )?)?;
         let start = self
             .column_data_offset
             .checked_add(self.wrt.written_bytes())
@@ -336,6 +355,16 @@ impl<W: io::Write> ColumnarSerializer<W> {
         let _scope = self.directory_reservation.enter();
         let sstable_bytes: Vec<u8> = self.sstable_range.finish()?;
         let sstable_num_bytes: u64 = sstable_bytes.len() as u64;
+        // The directory, its length, the row count and the footer must all end within `u64`
+        // in the combined file: check before writing any of them.
+        let tail_num_bytes = (sstable_bytes.len() as u64)
+            .checked_add(
+                (mem::size_of::<u64>()
+                    + mem::size_of::<RowId>()
+                    + super::super::format_version::footer().len()) as u64,
+            )
+            .ok_or_else(invalid_data)?;
+        let end = start.checked_add(tail_num_bytes).ok_or_else(invalid_data)?;
         let output_id = crate::scratch::next_id();
         let _output_scope = crate::scratch::output_scope(&self.scratch, output_id);
         let result = (|| {
@@ -346,9 +375,12 @@ impl<W: io::Write> ColumnarSerializer<W> {
                 .write_all(&super::super::format_version::footer())?;
             self.wrt.flush()
         })();
-        let end = self
-            .column_data_offset
-            .saturating_add(self.wrt.written_bytes());
+        // On a failed write, only what was written: within the checked extent.
+        let end = if result.is_ok() {
+            end
+        } else {
+            self.column_data_offset + self.wrt.written_bytes()
+        };
         if let Some(budget) = &self.scratch {
             budget.output_finished(output_id, start..end, result.is_ok());
         }

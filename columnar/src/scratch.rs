@@ -14,7 +14,9 @@ pub enum ScratchOwner {
     /// remain charged by the caller; only completed byte ranges may be excluded.
     Output,
     /// Decoding an existing columnar file's directory: one block's decompression buffer, its
-    /// rebuilt key and its decoded ranges, and a small fixed handle.
+    /// rebuilt key and its decoded ranges, a small fixed handle and, once a block is
+    /// compressed, the zstd decompression context
+    /// (`sstable::BudgetedBlockStream::decompression_context_num_bytes`).
     BaseDirectory,
 }
 
@@ -114,41 +116,72 @@ pub(crate) fn checked_bound(base: usize, count: usize, per_item: usize) -> io::R
 
 // Includes vector growth/relocation, delta blocks, value blocks, index keys, directory
 // output, and the FST builder (20,000 registry cells plus transitions/unfinished nodes).
-// This is an acquisition ceiling, never an allocation or a reported memory peak.
-pub(crate) fn sstable_bound(key_bytes: usize, entries: usize) -> io::Result<usize> {
+// `max_key_len` is the longest key inserted. This is an acquisition ceiling, never an
+// allocation or a reported memory peak.
+pub(crate) fn sstable_bound(
+    key_bytes: usize,
+    max_key_len: usize,
+    entries: usize,
+) -> io::Result<usize> {
     let encoded = checked_bound(key_bytes, entries, 21)?;
-    let (base, per_byte) = if encoded > 4_000 {
-        (2 * 1024 * 1024, 128)
+    let bound = if encoded > 4_000 {
+        // Blocks hold about 4,000 bytes, so only here can there be several blocks and an FST.
+        let bound = checked_bound(2 * 1024 * 1024, encoded, 128)?;
+        checked_bound(bound, fst_stack_bound(max_key_len)?, 1)?
     } else {
-        (512, 16)
+        checked_bound(512, encoded, 16)?
     };
-    let bound = checked_bound(base, encoded, per_byte)?;
-    #[cfg(feature = "zstd-compression")]
-    let bound = if encoded > 2048 {
-        checked_bound(bound, 1, 32 * 1024 * 1024)?
-    } else {
-        bound
-    };
-    Ok(bound)
+    with_compression(bound, encoded)
 }
 
 /// As [`sstable_bound`], for a directory that may hold a block per entry: its sstable index
 /// then always builds an FST, and each block adds index metadata.
-pub(crate) fn sstable_bound_block_per_entry(key_bytes: usize, entries: usize) -> io::Result<usize> {
+pub(crate) fn sstable_bound_block_per_entry(
+    key_bytes: usize,
+    max_key_len: usize,
+    entries: usize,
+) -> io::Result<usize> {
     let bound = if entries > 1 {
         let encoded = checked_bound(key_bytes, entries, 21)?;
         let bound = checked_bound(2 * 1024 * 1024, encoded, 128)?;
-        #[cfg(feature = "zstd-compression")]
-        let bound = if encoded > 2048 {
-            checked_bound(bound, 1, 32 * 1024 * 1024)?
-        } else {
-            bound
-        };
-        bound.max(sstable_bound(key_bytes, entries)?)
+        let bound = checked_bound(bound, fst_stack_bound(max_key_len)?, 1)?;
+        with_compression(bound, encoded)?.max(sstable_bound(key_bytes, max_key_len, entries)?)
     } else {
-        sstable_bound(key_bytes, entries)?
+        sstable_bound(key_bytes, max_key_len, entries)?
     };
     checked_bound(bound, entries, BLOCK_METADATA_NUM_BYTES)
+}
+
+// The FST builder (tantivy-fst 0.5, `raw::build`) keeps a stack of unfinished nodes holding
+// one node per byte of the key being added plus one (`UnfinishedNodes::add_suffix`). A node,
+// `BuilderNodeUnfinished`, is 64 bytes: a 40-byte `BuilderNode` and a 24-byte
+// `Option<LastTransition>`. The stack starts at a capacity of 64 nodes (4 KiB, within the
+// fixed allowance), only grows, and doubles when full; a doubling from capacity `c` holds the
+// `c` old and `2c` new nodes together and happens only for a key longer than `c - 1` bytes, so
+// `c` never exceeds the longest key. The index's keys are block keys, possibly shortened,
+// never longer than the longest key inserted.
+const FST_STACK_NODE_NUM_BYTES: usize = 64;
+const FST_STACK_INITIAL_CAPACITY: usize = 64;
+fn fst_stack_bound(max_key_len: usize) -> io::Result<usize> {
+    if max_key_len < FST_STACK_INITIAL_CAPACITY {
+        return Ok(0);
+    }
+    checked_bound(0, max_key_len, 3 * FST_STACK_NODE_NUM_BYTES)
+}
+
+// A block above 2,048 bytes is compressed with a zstd context of its own, allocated by zstd
+// outside the Rust allocator and freed before the next block.
+#[cfg(feature = "zstd-compression")]
+fn with_compression(bound: usize, encoded: usize) -> io::Result<usize> {
+    if encoded > 2048 {
+        checked_bound(bound, 1, sstable::zstd_compression_context_num_bytes())
+    } else {
+        Ok(bound)
+    }
+}
+#[cfg(not(feature = "zstd-compression"))]
+fn with_compression(bound: usize, _encoded: usize) -> io::Result<usize> {
+    Ok(bound)
 }
 // A block's index entry, its share of the index's growth, and its block address.
 const BLOCK_METADATA_NUM_BYTES: usize = 256;

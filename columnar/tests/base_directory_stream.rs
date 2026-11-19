@@ -284,13 +284,19 @@ fn stream_reserves_one_block_and_releases_it() {
         "{peak}"
     );
     // A block's decoded state: its bytes, a key at most twice its length and its ranges,
-    // plus a small fixed handle.
+    // plus a small fixed handle and, for compressed blocks, the decompression context.
+    #[cfg(feature = "zstd-compression")]
+    let context =
+        sstable::BudgetedBlockStream::<sstable::RangeSSTable>::decompression_context_num_bytes();
+    #[cfg(not(feature = "zstd-compression"))]
+    let context = 0;
     let bound = directory_block_sizes(&split_columnar(&large).directory)
         .into_iter()
         .map(|(len, ranges)| 3 * len + 16 * ranges)
         .max()
         .unwrap()
-        + 1024;
+        + 1024
+        + context;
     assert!(peak <= bound, "{peak} > {bound}");
     assert_eq!(large_budget.total_held(), 0);
 }
