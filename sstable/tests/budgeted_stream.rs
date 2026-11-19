@@ -17,6 +17,7 @@ use tantivy_sstable::{BudgetedBlockStream, DecodeBudget, Dictionary, RangeSSTabl
 thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
     static LARGEST: Cell<usize> = const { Cell::new(0) };
+    static TOTAL: Cell<usize> = const { Cell::new(0) };
 }
 struct Allocator;
 #[global_allocator]
@@ -25,6 +26,7 @@ fn record(bytes: usize) {
     let _ = ARMED.try_with(|armed| {
         if armed.get() {
             let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(bytes)));
+            let _ = TOTAL.try_with(|total| total.set(total.get() + bytes));
         }
     });
 }
@@ -48,11 +50,19 @@ unsafe impl GlobalAlloc for Allocator {
 
 /// Runs `f` and returns its result with the largest single allocation it made.
 fn largest_allocation<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let (result, largest, _) = allocations(f);
+    (result, largest)
+}
+
+/// Runs `f` and returns its result with the largest single allocation it made and the sum
+/// of every allocation's size (a reallocation counts its new size).
+fn allocations<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
     LARGEST.with(|l| l.set(0));
+    TOTAL.with(|t| t.set(0));
     ARMED.with(|a| a.set(true));
     let result = f();
     ARMED.with(|a| a.set(false));
-    (result, LARGEST.with(|l| l.get()))
+    (result, LARGEST.with(|l| l.get()), TOTAL.with(|t| t.get()))
 }
 
 const KIB_64: usize = 64 * 1024;
@@ -551,6 +561,32 @@ fn stream_fails_once_and_stays_failed() {
     assert!(stream.advance().is_err());
 }
 
+/// Opens `sstable` outside any measurement window, then advances it once inside one.
+/// Returns the advance's result, the bytes it allocated, and the most the budget held.
+fn first_advance(sstable: Vec<u8>, budget: Arc<Budget>) -> (io::Result<bool>, usize, usize) {
+    let mut stream =
+        BudgetedBlockStream::<RangeSSTable>::new(OwnedBytes::new(sstable), budget.clone()).unwrap();
+    let (result, _, total) = allocations(|| stream.advance());
+    (result, total, budget.peak())
+}
+
+#[cfg(not(feature = "zstd-compression"))]
+#[test]
+fn a_compressed_block_without_the_feature_is_refused_without_allocating() {
+    let content = block_content(&[0, 1], &[(0, b"a")]);
+    let sstable = assemble(&Parts {
+        blocks: vec![(1, content)],
+        index: Vec::new(),
+        num_terms: 0,
+        version: 3,
+    });
+    let budget = Budget::new(usize::MAX);
+    let (result, allocated, _) = first_advance(sstable, budget.clone());
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
+    assert_eq!(allocated, 0, "the refusal allocated {allocated} bytes");
+    assert_eq!(budget.held(), 0);
+}
+
 #[cfg(feature = "zstd-compression")]
 mod compressed {
     use super::*;
@@ -567,6 +603,23 @@ mod compressed {
         frame.extend_from_slice(&header.to_le_bytes()[..3]);
         frame.extend_from_slice(raw);
         frame
+    }
+
+    /// A frame whose header declares `content_size` in an eight-byte field, followed by one
+    /// last raw block of `raw`.
+    fn frame_declaring_u64(content_size: u64, raw: &[u8]) -> Vec<u8> {
+        let mut frame = ZSTD_MAGIC.to_vec();
+        frame.push(0b1110_0000);
+        frame.extend_from_slice(&content_size.to_le_bytes());
+        let header = 1u32 | ((raw.len() as u32) << 3);
+        frame.extend_from_slice(&header.to_le_bytes()[..3]);
+        frame.extend_from_slice(raw);
+        frame
+    }
+
+    fn context_num_bytes() -> usize {
+        // SAFETY: a pure function of the zstd build.
+        unsafe { zstd::zstd_safe::zstd_sys::ZSTD_estimateDCtxSize() }
     }
 
     fn compress_without_content_size(data: &[u8]) -> Vec<u8> {
@@ -610,6 +663,127 @@ mod compressed {
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::OutOfMemory);
         assert!(largest <= KIB_64, "allocated {largest} bytes");
         assert_eq!(budget.held(), 0);
+    }
+
+    #[test]
+    fn a_bound_past_the_largest_allocation_is_refused_under_an_admitting_budget() {
+        // 2^63 fits in a `usize` but no allocation may exceed `isize::MAX` bytes.
+        for declared in [1u64 << 63, (1u64 << 63) | (1 << 62)] {
+            let frame = frame_declaring_u64(declared, b"x");
+            assert_eq!(
+                zstd::bulk::Decompressor::upper_bound(&frame),
+                Some(declared as usize)
+            );
+            let budget = Budget::new(usize::MAX);
+            let sstable = compressed_sstable(frame);
+            let (result, largest) = largest_allocation(|| stream_all(&sstable, budget.clone()));
+            assert_invalid(result);
+            assert!(largest <= KIB_64, "allocated {largest} bytes");
+            assert_eq!(budget.held(), 0);
+        }
+    }
+
+    /// An empty frame: its bound is zero, so the context is its only allocation.
+    fn empty_frame_sstable() -> Vec<u8> {
+        let frame = zstd::bulk::compress(&[], 3).unwrap();
+        assert_eq!(zstd::bulk::Decompressor::upper_bound(&frame), Some(0));
+        compressed_sstable(frame)
+    }
+
+    #[test]
+    fn a_zero_budget_refuses_the_decompression_context() {
+        let budget = Budget::new(0);
+        let (result, largest) =
+            largest_allocation(|| stream_all(&empty_frame_sstable(), budget.clone()));
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::OutOfMemory);
+        assert!(largest <= KIB_64, "allocated {largest} bytes");
+        assert_eq!(budget.held(), 0);
+    }
+
+    /// A budget recording, for each reservation, its size and how many context-sized
+    /// allocations preceded it.
+    struct OrderBudget {
+        reservations: std::sync::Mutex<Vec<(usize, usize)>>,
+    }
+    impl DecodeBudget for OrderBudget {
+        fn reserve(&self, bytes: usize) -> io::Result<()> {
+            let seen = LARGEST.with(|l| l.get());
+            let before = usize::from(seen >= context_num_bytes());
+            ARMED.with(|a| a.set(false));
+            self.reservations.lock().unwrap().push((bytes, before));
+            ARMED.with(|a| a.set(true));
+            Ok(())
+        }
+        fn release(&self, _: usize) {}
+    }
+
+    #[test]
+    fn the_decompression_context_is_reserved_before_it_is_created() {
+        let context = context_num_bytes();
+        assert!(context > KIB_64);
+        let budget = Arc::new(OrderBudget {
+            reservations: std::sync::Mutex::new(Vec::new()),
+        });
+        let sstable = empty_frame_sstable();
+        let (result, largest) = largest_allocation(|| stream_all(&sstable, budget.clone()));
+        // The empty block holds no range count.
+        assert_invalid(result);
+        let reservations = budget.reservations.lock().unwrap().clone();
+        assert_eq!(
+            reservations,
+            vec![(context, 0)],
+            "the context is reserved before any allocation of its size"
+        );
+        // The context is the stream's own allocation, made after its reservation.
+        assert!(largest >= context, "largest allocation {largest}");
+        assert_eq!(
+            BudgetedBlockStream::<RangeSSTable>::decompression_context_num_bytes(),
+            context
+        );
+    }
+
+    #[test]
+    fn the_decompression_context_is_released_on_drop() {
+        let (sstable, _) = write_sstable(2000, 4000);
+        let budget = Budget::new(usize::MAX);
+        let mut stream =
+            BudgetedBlockStream::<RangeSSTable>::new(OwnedBytes::new(sstable), budget.clone())
+                .unwrap();
+        assert!(stream.advance().unwrap());
+        assert!(budget.held() >= context_num_bytes());
+        drop(stream);
+        assert_eq!(budget.held(), 0);
+    }
+
+    #[test]
+    fn rejected_frames_allocate_only_what_was_reserved() {
+        let content = block_content(&[0, 1], &[(0, b"a")]);
+        // A frame declaring 100 bytes whose one compressed block is garbage.
+        let mut corrupt = ZSTD_MAGIC.to_vec();
+        corrupt.push(0b0010_0000);
+        corrupt.push(100);
+        let header = 1u32 | (2 << 1) | (10 << 3);
+        corrupt.extend_from_slice(&header.to_le_bytes()[..3]);
+        corrupt.extend_from_slice(&[0xff; 10]);
+        assert_eq!(zstd::bulk::Decompressor::upper_bound(&corrupt), Some(100));
+        let cases = [
+            (
+                "decodes past its declared size",
+                frame_declaring(2, &content),
+            ),
+            ("a corrupt block", corrupt),
+        ];
+        for (case, frame) in cases {
+            let budget = Budget::new(usize::MAX);
+            let (result, allocated, reserved) =
+                first_advance(compressed_sstable(frame), budget.clone());
+            assert!(result.is_err(), "{case}");
+            assert!(
+                allocated <= reserved,
+                "{case}: allocated {allocated} bytes, reserved {reserved}"
+            );
+            assert_eq!(budget.held(), 0, "{case}");
+        }
     }
 
     #[test]
@@ -669,9 +843,11 @@ mod compressed {
         let rebuilt = assemble(&parts);
         let largest_bound = *bounds.iter().max().unwrap();
         assert!(largest_bound > largest_plain);
-        // The computed bound, plus a block's key (twice its length while it moves) and its
-        // ranges (16 bytes each, fewer than one per two bytes).
-        let budget = Budget::new(largest_bound + 2 * largest_plain + 8 * largest_plain);
+        // The computed bound, plus a block's key (twice its length while it moves), its
+        // ranges (16 bytes each, fewer than one per two bytes) and the context.
+        let budget = Budget::new(
+            largest_bound + 2 * largest_plain + 8 * largest_plain + context_num_bytes(),
+        );
         assert_eq!(stream_all(&rebuilt, budget.clone()).unwrap(), entries);
         assert!(budget.peak() >= largest_bound);
         assert_eq!(budget.held(), 0);

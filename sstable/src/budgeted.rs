@@ -35,6 +35,15 @@ fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
+/// The bytes `count` elements of `T` take, refusing a size no allocation can have: a
+/// `Vec` never exceeds `isize::MAX` bytes, and asking for more panics.
+fn layout_num_bytes<T>(count: usize) -> io::Result<usize> {
+    count
+        .checked_mul(mem::size_of::<T>())
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .ok_or_else(invalid)
+}
+
 /// Reads a vint at `*pos`, refusing one that runs past `bytes` or overflows a `u64`.
 fn read_vint(bytes: &[u8], pos: &mut usize) -> io::Result<u64> {
     let mut value = 0u64;
@@ -60,10 +69,11 @@ struct Reserved {
     decompressed: usize,
     key: usize,
     ranges: usize,
+    context: usize,
 }
 impl Reserved {
     fn total(&self) -> usize {
-        self.decompressed + self.key + self.ranges
+        self.decompressed + self.key + self.ranges + self.context
     }
 }
 
@@ -84,7 +94,11 @@ enum State {
 ///   The frame is decompressed into exactly that capacity;
 /// - a block's decoded values, at the count the block declares, once that count is checked against
 ///   the bytes left to encode it;
-/// - the rebuilt key, at the block's decoded length, which bounds every key it holds.
+/// - the rebuilt key, at the block's decoded length, which bounds every key it holds;
+/// - for the first compressed block, the zstd decompression context, at
+///   [`decompression_context_num_bytes`](Self::decompression_context_num_bytes). The context
+///   lives in a buffer the stream allocates, so zstd allocates nothing itself; it decodes
+///   frames in one shot, and refuses legacy frames, which would need a context of their own.
 ///
 /// Buffers are reused from block to block, so the stream holds one block's decoded state
 /// at a time; its reservation grows to cover the largest block decoded so far and is released
@@ -92,11 +106,13 @@ enum State {
 ///
 /// Malformed input is refused with [`io::ErrorKind::InvalidData`] before any buffer of the
 /// offending size is allocated: a footer or block that runs past the bytes, a frame without a
-/// computable bound, one whose bound does not fit in `usize` or that decodes past it, a count
+/// computable bound, one whose bound exceeds `isize::MAX` or that fails to decode within it, a
+/// count
 /// its bytes cannot encode, an overflowing range, a key that is not strictly greater than the
 /// previous one, or a block whose keys and values disagree. A budget refusal is returned as
-/// the budget's error. After any error the stream is failed and every later
-/// [`advance`](Self::advance) errs. The stream never panics.
+/// the budget's error. Without the `zstd-compression` feature, a compressed block is refused
+/// with [`io::ErrorKind::Unsupported`]. Refusing allocates nothing. After any error the stream
+/// is failed and every later [`advance`](Self::advance) errs. The stream never panics.
 pub struct BudgetedBlockStream<S: SSTable = RangeSSTable> {
     /// The data blocks not yet read.
     data: OwnedBytes,
@@ -114,8 +130,10 @@ pub struct BudgetedBlockStream<S: SSTable = RangeSSTable> {
     ranges: Vec<Range<u64>>,
     /// Index of the next entry's value in `ranges`.
     next_value: usize,
+    /// The storage of a static zstd decompression context, once a compressed block needs one.
+    /// `u64` elements give it the 8-byte alignment zstd requires.
     #[cfg(feature = "zstd-compression")]
-    decompressor: Option<zstd::bulk::Decompressor<'static>>,
+    context: Vec<u64>,
     _sstable: PhantomData<S>,
 }
 
@@ -153,7 +171,7 @@ impl BudgetedBlockStream<RangeSSTable> {
             ranges: Vec::new(),
             next_value: 0,
             #[cfg(feature = "zstd-compression")]
-            decompressor: None,
+            context: Vec::new(),
             _sstable: PhantomData,
         })
     }
@@ -261,10 +279,20 @@ impl BudgetedBlockStream<RangeSSTable> {
         Ok(true)
     }
 
+    /// The bytes reserved for the zstd decompression context, before the first compressed
+    /// block is decoded: the size zstd gives for a static context (`ZSTD_estimateDCtxSize`).
+    /// It stays reserved until the stream ends, fails or drops.
+    #[cfg(feature = "zstd-compression")]
+    pub fn decompression_context_num_bytes() -> usize {
+        zstd_context::num_bytes()
+    }
+
     #[cfg(feature = "zstd-compression")]
     fn decompress(&mut self, frame: &[u8]) -> io::Result<()> {
-        use zstd::bulk::Decompressor;
-        let bound = Decompressor::upper_bound(frame).ok_or_else(invalid)?;
+        // `ZSTD_decompressBound` parses the frame headers only and allocates nothing.
+        let bound = zstd::zstd_safe::decompress_bound(frame).map_err(|_| invalid())?;
+        let bound = usize::try_from(bound).map_err(|_| invalid())?;
+        let bound = layout_num_bytes::<u8>(bound)?;
         if bound > self.decompressed.capacity() {
             // The previous contents are not needed: free them before allocating.
             self.decompressed = Vec::new();
@@ -273,23 +301,22 @@ impl BudgetedBlockStream<RangeSSTable> {
         }
         self.decompressed.clear();
         self.decompressed.resize(bound, 0);
-        let decompressor = match &mut self.decompressor {
-            Some(decompressor) => decompressor,
-            slot => slot.insert(Decompressor::new()?),
-        };
-        let len = decompressor
-            .decompress_to_buffer(frame, &mut self.decompressed[..bound])
-            .map_err(|_| invalid())?;
+        if self.context.is_empty() {
+            let words = zstd_context::num_bytes().div_ceil(mem::size_of::<u64>());
+            let bytes = layout_num_bytes::<u64>(words)?;
+            self.reserve_to(Component::Context, bytes)?;
+            let mut context = vec![0u64; words];
+            zstd_context::init(&mut context)?;
+            self.context = context;
+        }
+        let len = zstd_context::decompress(&mut self.context, &mut self.decompressed, frame)?;
         self.decompressed.truncate(len);
         Ok(())
     }
 
     #[cfg(not(feature = "zstd-compression"))]
     fn decompress(&mut self, _frame: &[u8]) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "zstd-compression feature is not enabled",
-        ))
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     /// Decodes the block's range chain, reserving it at its checked count first.
@@ -304,9 +331,7 @@ impl BudgetedBlockStream<RangeSSTable> {
         let num_ranges = (count as usize).saturating_sub(1);
         if num_ranges > self.ranges.capacity() {
             self.ranges = Vec::new();
-            let bytes = num_ranges
-                .checked_mul(mem::size_of::<Range<u64>>())
-                .ok_or_else(invalid)?;
+            let bytes = layout_num_bytes::<Range<u64>>(num_ranges)?;
             self.reserve_to(Component::Ranges, bytes)?;
             self.ranges = Vec::with_capacity(num_ranges);
         }
@@ -339,7 +364,9 @@ impl BudgetedBlockStream<RangeSSTable> {
             return Ok(());
         }
         // The old and new keys live together while the contents move.
-        let bytes = capacity.checked_add(len).ok_or_else(invalid)?;
+        let bytes = capacity
+            .checked_add(layout_num_bytes::<u8>(len)?)
+            .ok_or_else(invalid)?;
         self.reserve_to(Component::Key, bytes)?;
         let mut key = Vec::with_capacity(len);
         key.extend_from_slice(&self.key);
@@ -406,6 +433,7 @@ impl BudgetedBlockStream<RangeSSTable> {
             Component::Decompressed => &mut self.reserved.decompressed,
             Component::Key => &mut self.reserved.key,
             Component::Ranges => &mut self.reserved.ranges,
+            Component::Context => &mut self.reserved.context,
         };
         if bytes > *reserved {
             self.budget.reserve(bytes - *reserved)?;
@@ -426,7 +454,7 @@ impl BudgetedBlockStream<RangeSSTable> {
         self.cursor = 0;
         #[cfg(feature = "zstd-compression")]
         {
-            self.decompressor = None;
+            self.context = Vec::new();
         }
         let total = mem::take(&mut self.reserved).total();
         if total > 0 {
@@ -436,10 +464,13 @@ impl BudgetedBlockStream<RangeSSTable> {
 }
 
 #[derive(Clone, Copy)]
+// Only a compressed block reserves a decompression buffer and a context.
+#[cfg_attr(not(feature = "zstd-compression"), allow(dead_code))]
 enum Component {
     Decompressed,
     Key,
     Ranges,
+    Context,
 }
 
 impl<S: SSTable> Drop for BudgetedBlockStream<S> {
@@ -448,10 +479,68 @@ impl<S: SSTable> Drop for BudgetedBlockStream<S> {
         self.decompressed = Vec::new();
         self.key = Vec::new();
         self.ranges = Vec::new();
+        #[cfg(feature = "zstd-compression")]
+        {
+            self.context = Vec::new();
+        }
         let total = mem::take(&mut self.reserved).total();
         if total > 0 {
             self.budget.release(total);
         }
+    }
+}
+
+/// A zstd decompression context in caller-provided storage (`ZSTD_initStaticDCtx`): zstd
+/// never allocates for it, and reports errors as codes, so refusing a frame allocates
+/// nothing.
+#[cfg(feature = "zstd-compression")]
+mod zstd_context {
+    use std::io;
+
+    use zstd::zstd_safe::zstd_sys;
+
+    use super::invalid;
+
+    /// The storage a static context needs: `sizeof(ZSTD_DCtx)`.
+    pub(super) fn num_bytes() -> usize {
+        // SAFETY: a pure function of the zstd build.
+        unsafe { zstd_sys::ZSTD_estimateDCtxSize() }
+    }
+
+    /// Initializes a context in `storage`, which must hold at least [`num_bytes`].
+    pub(super) fn init(storage: &mut [u64]) -> io::Result<()> {
+        let pointer = storage.as_mut_ptr().cast::<std::ffi::c_void>();
+        // SAFETY: `storage` is 8-byte aligned, writable for its whole length, and outlives
+        // every use of the context, which is only ever reached through it.
+        let context = unsafe { zstd_sys::ZSTD_initStaticDCtx(pointer, size_of_val(storage)) };
+        // zstd places the context at the start of the storage.
+        if context.cast::<std::ffi::c_void>() != pointer {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// Decompresses every frame of `src` into `dst` with the context [`init`] placed in
+    /// `storage`, returning the decoded length. Refuses a frame that does not decode within
+    /// `dst`, is corrupt, or is legacy, which a static context cannot decode.
+    pub(super) fn decompress(storage: &mut [u64], dst: &mut [u8], src: &[u8]) -> io::Result<usize> {
+        let context = storage.as_mut_ptr().cast::<zstd_sys::ZSTD_DCtx>();
+        // SAFETY: `context` is the static context `init` placed at the start of `storage`,
+        // borrowed mutably here; `dst` and `src` are valid for their lengths.
+        let code = unsafe {
+            zstd_sys::ZSTD_decompressDCtx(
+                context,
+                dst.as_mut_ptr().cast(),
+                dst.len(),
+                src.as_ptr().cast(),
+                src.len(),
+            )
+        };
+        // SAFETY: a pure function of its argument.
+        if unsafe { zstd_sys::ZSTD_isError(code) } != 0 {
+            return Err(invalid());
+        }
+        Ok(code)
     }
 }
 

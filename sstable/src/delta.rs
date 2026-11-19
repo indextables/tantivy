@@ -11,9 +11,23 @@ use super::{BlockReader, value, vint};
 const FOUR_BIT_LIMITS: usize = 1 << 4;
 const VINT_MODE: u8 = 1u8;
 const BLOCK_LEN: usize = 4_000;
+#[cfg(feature = "zstd-compression")]
+const COMPRESSION_LEVEL: i32 = 3;
+
+/// The most memory zstd allocates, outside the Rust allocator, to compress one block of the
+/// writer: the context `ZSTD_estimateCCtxSize` gives for the writer's level, the largest over
+/// every source size. A block is compressed in one call with a context of its own, freed before
+/// the next block; one-shot compression into a buffer of `ZSTD_compressBound` bytes needs no
+/// streaming buffers.
+#[cfg(feature = "zstd-compression")]
+pub fn zstd_compression_context_num_bytes() -> usize {
+    // SAFETY: a pure function of the zstd build and its argument.
+    unsafe { zstd::zstd_safe::zstd_sys::ZSTD_estimateCCtxSize(COMPRESSION_LEVEL) }
+}
 
 pub struct DeltaWriter<W, TValueWriter>
-where W: io::Write
+where
+    W: io::Write,
 {
     block: Vec<u8>,
     write: CountingWriter<BufWriter<W>>,
@@ -73,7 +87,7 @@ where
 
                 let max_len = zstd::zstd_safe::compress_bound(buffer.len());
                 self.block.reserve(max_len);
-                Compressor::new(3)?.compress_to_buffer(buffer, &mut self.block)?;
+                Compressor::new(COMPRESSION_LEVEL)?.compress_to_buffer(buffer, &mut self.block)?;
 
                 // verify compression had a positive impact
                 if self.block.len() < buffer.len() {
@@ -146,7 +160,8 @@ pub struct DeltaReader<TValueReader> {
 }
 
 impl<TValueReader> DeltaReader<TValueReader>
-where TValueReader: value::ValueReader
+where
+    TValueReader: value::ValueReader,
 {
     pub fn new(reader: OwnedBytes) -> Self {
         DeltaReader {
@@ -245,6 +260,30 @@ where TValueReader: value::ValueReader
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "zstd-compression")]
+    #[test]
+    fn a_block_compression_context_stays_within_its_estimate() {
+        let estimate = super::zstd_compression_context_num_bytes();
+        // Around the source-size tiers zstd selects parameters by, and past the largest.
+        for len in [
+            2049,
+            16 << 10,
+            (16 << 10) + 1,
+            (128 << 10) + 1,
+            (256 << 10) + 1,
+            4 << 20,
+        ] {
+            let block: Vec<u8> = (0..len as u32)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                .collect();
+            let mut compressor = zstd::bulk::Compressor::new(super::COMPRESSION_LEVEL).unwrap();
+            let mut out = Vec::with_capacity(zstd::zstd_safe::compress_bound(len));
+            compressor.compress_to_buffer(&block, &mut out).unwrap();
+            let used = compressor.context_mut().sizeof();
+            assert!(used <= estimate, "{len}: {used} > {estimate}");
+        }
+    }
+
     use super::DeltaReader;
     use crate::value::U64MonotonicValueReader;
 
