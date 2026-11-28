@@ -1,6 +1,10 @@
 mod phrase_prefix_query;
 mod phrase_prefix_scorer;
 mod phrase_prefix_weight;
+#[cfg(test)]
+mod s49_budget_tests;
+#[cfg(test)]
+pub(crate) mod test_budget;
 
 pub use phrase_prefix_query::PhrasePrefixQuery;
 pub use phrase_prefix_scorer::PhrasePrefixScorer;

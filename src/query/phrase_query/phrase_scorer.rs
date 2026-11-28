@@ -406,6 +406,21 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
         self.phrase_count
     }
 
+    /// Test-only hook (FORK-21 test budget): the capacity in bytes of each decoded position
+    /// buffer the scorer holds, by name, so a test can check that every growth was charged
+    /// before it happened.
+    #[cfg(test)]
+    pub(crate) fn position_buffer_capacity_bytes(&self) -> Vec<(&'static str, usize)> {
+        let u32_bytes = std::mem::size_of::<u32>();
+        vec![
+            ("left", self.left_positions.capacity() * u32_bytes),
+            ("right", self.right_positions.capacity() * u32_bytes),
+            ("left_slops", self.left_slops.capacity()),
+            ("slops_buffer", self.slops_buffer.capacity()),
+            ("positions_buffer", self.positions_buffer.capacity() * u32_bytes),
+        ]
+    }
+
     pub(crate) fn get_intersection(&mut self) -> &[u32] {
         intersection(&mut self.left_positions, &self.right_positions);
         &self.left_positions

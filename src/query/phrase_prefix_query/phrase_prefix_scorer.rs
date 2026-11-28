@@ -157,6 +157,22 @@ impl<TPostings: Postings> PhrasePrefixScorer<TPostings> {
         self.phrase_count
     }
 
+    /// Test-only hook (FORK-21 test budget): the capacity in bytes of each decoded position
+    /// buffer the scorer holds, by name: `leading` for a single leading term, the phrase
+    /// scorer's buffers for two or more, and `suffix` for the completions' buffer.
+    #[cfg(test)]
+    pub(crate) fn position_buffer_capacity_bytes(&self) -> Vec<(&'static str, usize)> {
+        let u32_bytes = std::mem::size_of::<u32>();
+        let mut capacities = match &self.phrase_scorer {
+            PhraseKind::SinglePrefix { positions, .. } => {
+                vec![("leading", positions.capacity() * u32_bytes)]
+            }
+            PhraseKind::MultiPrefix(phrase_scorer) => phrase_scorer.position_buffer_capacity_bytes(),
+        };
+        capacities.push(("suffix", self.suffix_position_buffer.capacity() * u32_bytes));
+        capacities
+    }
+
     fn matches_prefix(&mut self) -> bool {
         let mut count = 0;
         let current_doc = self.doc();

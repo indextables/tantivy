@@ -263,4 +263,94 @@ mod tests {
         assert_eq!(phrase_scorer.advance(), TERMINATED);
         Ok(())
     }
+
+    /// Fixture G of the cleanroom's Slice 49 scenarios: an analyzer that drops `the`, so the
+    /// last token of `"alpha beta the gam"*` stands at analyzed position 3.
+    fn create_gap_index(texts: &[&str]) -> crate::Result<(Index, crate::schema::Field)> {
+        use crate::schema::{IndexRecordOption, TextFieldIndexing, TextOptions};
+        use crate::tokenizer::{LowerCaser, SimpleTokenizer, StopWordFilter, TextAnalyzer};
+        let mut schema_builder = Schema::builder();
+        let text_field = schema_builder.add_text_field(
+            "text",
+            TextOptions::default().set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer("stop_the")
+                    .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+            ),
+        );
+        let index = Index::create_in_ram(schema_builder.build());
+        index.tokenizers().register(
+            "stop_the",
+            TextAnalyzer::builder(SimpleTokenizer::default())
+                .filter(LowerCaser)
+                .filter(StopWordFilter::remove(vec!["the".to_string()]))
+                .build(),
+        );
+        let mut index_writer: IndexWriter = index.writer_for_tests()?;
+        for &text in texts {
+            index_writer.add_document(doc!(text_field=>text))?;
+        }
+        index_writer.commit()?;
+        Ok((index, text_field))
+    }
+
+    fn matching_docs(index: &Index, query: &PhrasePrefixQuery) -> crate::Result<Vec<u32>> {
+        let searcher = index.reader()?.searcher();
+        let weight = query.weight(EnableScoring::disabled_from_searcher(&searcher))?;
+        let mut scorer = weight.scorer(searcher.segment_reader(0u32), 1.0)?;
+        let mut docs = Vec::new();
+        while scorer.doc() != TERMINATED {
+            docs.push(scorer.doc());
+            scorer.advance();
+        }
+        Ok(docs)
+    }
+
+    // S49-37: offset of the last token (FORK-21; cleanroom CORE-QRY-IQ-040, CORE-QRY-IQ-045).
+    // The pinned scorer tests the completion at offset 1 from the last leading term whatever the
+    // last token's position, which gives [1] here.
+    // @spec FORK-21, CORE-QRY-IQ-040, CORE-QRY-IQ-045
+    #[test]
+    pub fn s49_37_offset_of_the_last_token() -> crate::Result<()> {
+        let (index, field) = create_gap_index(&[
+            "alpha beta the gamma",
+            "alpha beta gamma",
+            "alpha beta the gamut",
+            "alpha beta delta gamma",
+        ])?;
+        let term = |text: &str| Term::from_field_text(field, text);
+        // The walking query, with the analyzed offsets.
+        let walking = PhrasePrefixQuery::new_with_offset(vec![
+            (0, term("alpha")),
+            (1, term("beta")),
+            (3, term("gam")),
+        ]);
+        assert_eq!(matching_docs(&index, &walking)?, vec![0, 2, 3]);
+        // The query built from the caller's list.
+        let listed = PhrasePrefixQuery::new_with_completions(
+            vec![(0, term("alpha")), (1, term("beta"))],
+            (3, term("gam")),
+            vec![term("gamma"), term("gamut")],
+        );
+        assert_eq!(matching_docs(&index, &listed)?, vec![0, 2, 3]);
+        Ok(())
+    }
+
+    // S49-37, one leading term with the last token at 2.
+    // @spec FORK-21, CORE-QRY-IQ-040, CORE-QRY-IQ-045
+    #[test]
+    pub fn s49_37_offset_of_the_last_token_one_leading_term() -> crate::Result<()> {
+        let (index, field) =
+            create_gap_index(&["alpha the gamma", "alpha gamma", "alpha delta gamut"])?;
+        let term = |text: &str| Term::from_field_text(field, text);
+        let walking = PhrasePrefixQuery::new_with_offset(vec![(0, term("alpha")), (2, term("gam"))]);
+        assert_eq!(matching_docs(&index, &walking)?, vec![0, 2]);
+        let listed = PhrasePrefixQuery::new_with_completions(
+            vec![(0, term("alpha"))],
+            (2, term("gam")),
+            vec![term("gamma"), term("gamut")],
+        );
+        assert_eq!(matching_docs(&index, &listed)?, vec![0, 2]);
+        Ok(())
+    }
 }
