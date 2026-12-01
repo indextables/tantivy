@@ -174,22 +174,26 @@ scores per doc from fieldnorms on both paths.
 
 | Item | Branch / commits | Upstreamable | Summary |
 |---|---|---|---|
-| FORK-n | `cleanroom/simd-2-merge-postings-remap` | yes | Merge: block fast path for remapping postings of stacked segments without deletes (doc ids are `base + doc`) on fields without positions; bulk `write_docs_with_offset` on the postings serializer. Byte-identical output (property-tested against the per-doc path at kernel, serializer and whole-merge level). Indicative 2-5x on whole merges of doc-only / freq-only fields; positions fields unchanged. No unsafe, no new dependencies. |
+| FORK-41 | `cleanroom/simd-2-merge-postings-remap` | yes | Merge: block fast path for remapping postings of stacked segments without deletes (doc ids are `base + doc`) on fields without positions; bulk `write_docs_with_offset` on the postings serializer. Byte-identical output (property-tested against the per-doc path at kernel, serializer and whole-merge level). Indicative 2-5x on whole merges of doc-only / freq-only fields; positions fields unchanged. No unsafe, no new dependencies. |
 
 ## Open questions
 
-- AVX2 was slower than the baseline auto-vectorized loop here; worth a re-check on the
-  workstation (and AVX-512 / NEON) before deciding the kernel is final.
+- AVX2 was slower than the baseline auto-vectorized loop here. Coordinator: the AVX2,
+  AVX-512 and NEON re-check is queued for the workstation's #385 timing run (commit
+  `22ddd65`, `MERGE_BENCH_REMAP_ONLY=1 cargo bench --bench merge_segments`, base
+  `f82f2bc0` against this branch). The portable loop stays on the branch until then.
 - Positions fields keep the per-doc path. A block path for them would need bulk position
   copying (positions are delta-encoded per doc and read through `PositionReader`);
   separate item.
 - `merged_doc_id_map` (`Vec<Option<DocId>>` of `max_doc` per segment) and the new
   offset check are rebuilt per field. They depend only on the mapping and could be built
-  once per merge; left as is to keep the change minimal.
-- MSRV: the brief says 1.99, `Cargo.toml` declares `rust-version = "1.91"`; this
-  container has stable 1.97.0, which builds everything, and nothing added needs a newer
-  compiler than 1.91 (no new language or library features). Not checked against an
-  actual 1.99 toolchain.
+  once per merge; left as is to keep the change minimal. Coordinator: follow-up FORK-46,
+  in a separate session based on this branch.
+- MSRV (resolved by the coordinator): the target is tantivy's own `rust-version = "1.91"`,
+  and `Cargo.toml` stays unchanged. The 1.99 in the brief is the indextables workspace
+  MSRV; 1.100.1 is only the toolchain P1 was built with. This change builds on stable
+  1.97.0 and uses no language or library feature newer than 1.91. It was not compiled
+  with a 1.91 toolchain.
 - The test-only switch is a thread-local read in `use_block_remap` under `cfg(test)`;
   upstream may prefer another way to force the per-doc path in tests.
 - aarch64: `cargo clippy -p tantivy --lib --target aarch64-unknown-linux-gnu
