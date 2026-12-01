@@ -51,10 +51,65 @@ where
     }
 }
 
+/// The descriptors a dictionary walk can have queued for its downloads (FORK-39): the walk
+/// waits on its thread when the channel is full, so the queue never outgrows this.
+#[cfg(feature = "quickwit")]
+pub const POSTING_RANGE_CHANNEL_CAPACITY: usize = 64;
+
+/// The bytes of storage one walk's descriptor channel can hold: a queue node (the descriptor,
+/// its option tag and a link) per slot, the slots being the capacity plus the walk's one sender
+/// plus the queue's stub node, with a fixed allowance for the channel's shared state.
+#[cfg(feature = "quickwit")]
+pub const POSTING_RANGE_CHANNEL_BYTES: usize =
+    (POSTING_RANGE_CHANNEL_CAPACITY + 2) * 4 * std::mem::size_of::<usize>() + 1024;
+
+#[cfg(feature = "quickwit")]
+fn posting_range_channel(
+    buffer: usize,
+) -> (
+    futures_channel::mpsc::Sender<Range<usize>>,
+    futures_channel::mpsc::Receiver<Range<usize>>,
+) {
+    futures_channel::mpsc::channel(buffer)
+}
+
+/// Wakes the thread a blocking send parked.
+#[cfg(feature = "quickwit")]
+struct UnparkThread(std::thread::Thread);
+
+#[cfg(feature = "quickwit")]
+impl std::task::Wake for UnparkThread {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Sends `item`, parking the calling thread while the channel is full; fails when the receiver
+/// is gone (dropping it wakes a parked sender).
+#[cfg(feature = "quickwit")]
+fn send_waiting<T>(sender: &mut futures_channel::mpsc::Sender<T>, item: T) -> io::Result<()> {
+    use std::task::{Context, Poll, Waker};
+    let waker = Waker::from(std::sync::Arc::new(UnparkThread(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        match sender.poll_ready(&mut cx) {
+            Poll::Ready(Ok(())) => {
+                return sender
+                    .start_send(item)
+                    .map_err(|_| io::Error::other("failed to send posting range back"));
+            }
+            Poll::Ready(Err(_)) => {
+                return Err(io::Error::other("failed to send posting range back"))
+            }
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
 #[cfg(feature = "quickwit")]
 fn send_coalesced_posting_ranges(
     posting_ranges: impl Iterator<Item = std::ops::Range<usize>>,
-    sender: futures_channel::mpsc::UnboundedSender<std::ops::Range<usize>>,
+    mut sender: futures_channel::mpsc::Sender<std::ops::Range<usize>>,
 ) -> io::Result<()> {
     let merged_posting_ranges = posting_ranges.coalesce(|range1, range2| {
         if range1.end + MERGE_HOLES_UNDER_BYTES >= range2.start {
@@ -64,9 +119,7 @@ fn send_coalesced_posting_ranges(
         }
     });
     for posting_range in merged_posting_ranges {
-        sender
-            .unbounded_send(posting_range)
-            .map_err(|_| io::Error::other("failed to send posting range back"))?;
+        send_waiting(&mut sender, posting_range)?;
     }
     Ok(())
 }
@@ -489,7 +542,7 @@ impl InvertedIndexReader {
 
     async fn download_posting_ranges(
         &self,
-        posting_ranges: futures_channel::mpsc::UnboundedReceiver<std::ops::Range<usize>>,
+        posting_ranges: futures_channel::mpsc::Receiver<std::ops::Range<usize>>,
     ) -> io::Result<bool> {
         let slices_downloaded = posting_ranges
             .map(|posting_range| {
@@ -527,7 +580,8 @@ impl InvertedIndexReader {
             .get_term_range_async(.., automaton.clone(), None, MERGE_HOLES_UNDER_BYTES)
             .await?;
 
-        let (sender, posting_ranges_to_load_stream) = futures_channel::mpsc::unbounded();
+        let (sender, posting_ranges_to_load_stream) =
+            posting_range_channel(POSTING_RANGE_CHANNEL_CAPACITY);
         let termdict = self.termdict.clone();
         let cpu_bound_task = move || {
             // then we build a 2nd iterator, this one with no holes, so we don't go through blocks
@@ -696,5 +750,95 @@ impl InvertedIndexReader {
             .await?
             .map(|term_info| term_info.doc_freq)
             .unwrap_or(0u32))
+    }
+}
+
+/// FORK-39: the posting-range descriptors a dictionary walk hands to its downloads go through a
+/// bounded channel whose sender waits on the walking thread when it is full; the consumer reads
+/// on its own; dropping the receiver wakes a waiting sender, which then fails.
+#[cfg(all(test, feature = "quickwit"))]
+mod descriptor_channel_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures::StreamExt;
+
+    use super::*;
+
+    /// Ranges far enough apart that none coalesces with the next.
+    fn apart(n: usize, produced: Arc<AtomicUsize>) -> impl Iterator<Item = Range<usize>> {
+        (0..n).map(move |i| {
+            produced.fetch_add(1, Ordering::SeqCst);
+            let start = i * (MERGE_HOLES_UNDER_BYTES + 1000);
+            start..start + 1
+        })
+    }
+
+    fn wait_for(cond: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if cond() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("condition not reached");
+    }
+
+    /// One sender with no spare slot: the walk stops while the channel is full, and taking one
+    /// descriptor (a slow read released) resumes it.
+    #[test]
+    fn a_full_channel_holds_the_walk_and_a_released_read_resumes_it() {
+        let (sender, mut receiver) = posting_range_channel(0);
+        let produced = Arc::new(AtomicUsize::new(0));
+        let p = produced.clone();
+        let walk = std::thread::spawn(move || send_coalesced_posting_ranges(apart(6, p), sender));
+        // One descriptor fills the channel; the walk produces at most the next one and waits.
+        wait_for(|| produced.load(Ordering::SeqCst) >= 2);
+        std::thread::sleep(Duration::from_millis(100));
+        let held = produced.load(Ordering::SeqCst);
+        assert!(
+            held <= 3,
+            "the walk ran ahead of a full channel: {held} produced"
+        );
+        assert_eq!(futures::executor::block_on(receiver.next()), Some(0..1));
+        wait_for(|| produced.load(Ordering::SeqCst) > held);
+        let rest: Vec<_> = futures::executor::block_on(receiver.collect::<Vec<_>>());
+        assert_eq!(rest.len(), 5);
+        walk.join().unwrap().unwrap();
+    }
+
+    /// Dropping the receiver wakes the waiting sender, which fails, so its closure ends and
+    /// releases what it holds.
+    #[test]
+    fn dropping_the_receiver_wakes_a_waiting_sender() {
+        let (sender, receiver) = posting_range_channel(0);
+        let produced = Arc::new(AtomicUsize::new(0));
+        let p = produced.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = send_coalesced_posting_ranges(apart(6, p), sender);
+            done_tx.send(result.is_err()).unwrap();
+        });
+        wait_for(|| produced.load(Ordering::SeqCst) >= 2);
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the sender waits on the full channel"
+        );
+        drop(receiver);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "woken, and failed"
+        );
+    }
+
+    /// The bytes of channel storage a caller charges cover the descriptors the channel holds.
+    #[test]
+    fn the_channel_storage_is_bounded() {
+        assert!(
+            POSTING_RANGE_CHANNEL_BYTES
+                >= (POSTING_RANGE_CHANNEL_CAPACITY + 1) * std::mem::size_of::<Range<usize>>()
+        );
     }
 }

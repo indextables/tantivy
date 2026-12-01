@@ -17,6 +17,10 @@ pub(crate) use self::index_meta::SegmentMetaInventory;
 pub use self::index_meta::{IndexMeta, IndexSettings, IndexSortByField, Order, SegmentMeta};
 pub use self::inverted_index_plugin::{InvertedIndexPlugin, InvertedIndexPluginWriter};
 pub use self::inverted_index_reader::InvertedIndexReader;
+#[cfg(feature = "quickwit")]
+pub use self::inverted_index_reader::{
+    POSTING_RANGE_CHANNEL_BYTES, POSTING_RANGE_CHANNEL_CAPACITY,
+};
 pub use self::segment::Segment;
 pub use self::segment_component::SegmentComponent;
 pub use self::segment_id::SegmentId;

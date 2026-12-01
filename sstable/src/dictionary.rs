@@ -110,12 +110,22 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
             let data = slice.read_bytes_async().await?;
             Ok(TSSTable::delta_reader(data))
         } else {
+            // The block list is allocated once at the selected count and never grows (FORK-39),
+            // so a caller can charge it at `count * BLOCK_ENTRY_BYTES` before the walk.
+            let bounds = (key_range.start_bound(), key_range.end_bound());
+            let count = self
+                .get_block_iterator_for_range_and_automaton(
+                    bounds,
+                    automaton,
+                    merge_holes_under_bytes,
+                )
+                .count();
             let blocks = stream::iter(self.get_block_iterator_for_range_and_automaton(
-                key_range,
+                bounds,
                 automaton,
                 merge_holes_under_bytes,
             ));
-            let data = blocks
+            let mut fetched = blocks
                 .map(|block_addr| {
                     let first_ordinal = block_addr.first_ordinal;
                     async move {
@@ -126,9 +136,11 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
                         io::Result::Ok((bytes, first_ordinal))
                     }
                 })
-                .buffered(5)
-                .try_collect::<Vec<_>>()
-                .await?;
+                .buffered(5);
+            let mut data = Vec::with_capacity(count);
+            while let Some(entry) = fetched.try_next().await? {
+                push_within_capacity(&mut data, entry)?;
+            }
             Ok(DeltaReader::from_multiple_blocks(data))
         }
     }
@@ -147,15 +159,20 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         } else {
             // if operations are sync, we assume latency is almost null, and there is no point in
             // merging across holes
-            let blocks = self.get_block_iterator_for_range_and_automaton(key_range, automaton, 0);
-            let data = blocks
-                .map(|block_addr| {
+            let bounds = (key_range.start_bound(), key_range.end_bound());
+            let count = self
+                .get_block_iterator_for_range_and_automaton(bounds, automaton, 0)
+                .count();
+            let blocks = self.get_block_iterator_for_range_and_automaton(bounds, automaton, 0);
+            let data = collect_exact(
+                count,
+                blocks.map(|block_addr| {
                     let first_ordinal = block_addr.first_ordinal;
                     self.sstable_slice
                         .read_bytes_slice(block_addr.byte_range)
                         .map(|bytes| (bytes, first_ordinal))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+                }),
+            )?;
             Ok(DeltaReader::from_multiple_blocks(data))
         }
     }
@@ -284,6 +301,14 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
                     Err((first, second))
                 }
             })
+    }
+
+    /// The number of blocks of the dictionary: the most block entries a walk over it can keep
+    /// (FORK-39; each costs [`crate::BLOCK_ENTRY_BYTES`]).
+    pub fn num_blocks(&self) -> usize {
+        self.sstable_index
+            .get_block_for_automaton(&tantivy_fst::automaton::AlwaysMatch)
+            .count()
     }
 
     /// Opens a `TermDictionary`.
@@ -673,6 +698,27 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         self.sstable_slice.read_bytes_async().await?;
         Ok(())
     }
+}
+
+/// Collects `items` into a vector allocated once at `count` entries; an item beyond it is an
+/// error rather than a growth.
+pub(crate) fn collect_exact<T>(
+    count: usize,
+    items: impl Iterator<Item = io::Result<T>>,
+) -> io::Result<Vec<T>> {
+    let mut out = Vec::with_capacity(count);
+    for item in items {
+        push_within_capacity(&mut out, item?)?;
+    }
+    Ok(out)
+}
+
+fn push_within_capacity<T>(out: &mut Vec<T>, item: T) -> io::Result<()> {
+    if out.len() == out.capacity() {
+        return Err(io::Error::other("more dictionary blocks than were counted"));
+    }
+    out.push(item);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1187,5 +1233,60 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 3); // 0FFFF, 1FFFF, 2FFFF — the dictionary stops below 3FFFF
+    }
+}
+
+/// FORK-39: the list of block entries a walk keeps is allocated once at the selected block
+/// count and never grows, and the dictionary reports its block count so a caller can charge it.
+#[cfg(test)]
+mod block_list_tests {
+    use super::*;
+
+    /// A dictionary of `n` terms written with one-term blocks, so it holds `n` blocks.
+    fn one_term_blocks(n: usize) -> Dictionary<crate::MonotonicU64SSTable> {
+        let mut builder = Dictionary::<crate::MonotonicU64SSTable>::builder(Vec::new()).unwrap();
+        builder.set_block_len(16);
+        for i in 0..n as u64 {
+            builder.insert(format!("{i:06}").as_bytes(), &i).unwrap();
+        }
+        let bytes = builder.finish().unwrap();
+        Dictionary::from_bytes(OwnedBytes::new(bytes)).unwrap()
+    }
+
+    #[test]
+    fn the_block_count_is_reported() {
+        let dict = one_term_blocks(300);
+        assert!(dict.num_blocks() >= 2, "{}", dict.num_blocks());
+        let all: usize = dict
+            .get_block_iterator_for_range_and_automaton(.., &AlwaysMatch, 0)
+            .count();
+        assert!(all <= dict.num_blocks());
+    }
+
+    /// For every selected count, a power of two plus one included, the list holds exactly the
+    /// selected blocks at exactly that capacity.
+    #[test]
+    fn the_block_list_is_allocated_at_its_selected_count() {
+        for want in [1usize, 2, 3, 4, 5, 8, 9, 16, 17, 33] {
+            let entries = (0..want as u64).map(|i| Ok::<_, io::Error>((OwnedBytes::empty(), i)));
+            let list = collect_exact(want, entries).unwrap();
+            assert_eq!(list.len(), want);
+            assert_eq!(list.capacity(), want, "no growth beyond the selected count");
+        }
+    }
+
+    /// More entries than the selected count is refused rather than grown.
+    #[test]
+    fn the_block_list_never_grows() {
+        let more = (0..4u64).map(|i| Ok::<_, io::Error>((OwnedBytes::empty(), i)));
+        assert!(collect_exact(3, more).is_err());
+    }
+
+    #[test]
+    fn the_entry_size_is_the_one_charged() {
+        assert_eq!(
+            crate::BLOCK_ENTRY_BYTES,
+            std::mem::size_of::<(OwnedBytes, u64)>()
+        );
     }
 }

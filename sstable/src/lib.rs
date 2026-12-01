@@ -54,6 +54,9 @@ pub(crate) mod vint;
 pub use budgeted::{BudgetedBlockStream, DecodeBudget};
 pub use common::{KeyTracking, WithoutKeys};
 pub use dictionary::{Dictionary, TermOrdHit};
+
+/// The bytes one entry of the block list a dictionary walk keeps costs (FORK-39).
+pub const BLOCK_ENTRY_BYTES: usize = std::mem::size_of::<(common::OwnedBytes, u64)>();
 pub use streamer::{Streamer, StreamerBuilder};
 
 mod block_reader;

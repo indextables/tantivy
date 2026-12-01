@@ -39,6 +39,10 @@ use std::io;
 use common::file_slice::FileSlice;
 use common::BinarySerializable;
 pub use common::{KeyTracking, WithoutKeys};
+/// The bytes one entry of the block list a term-dictionary walk keeps costs (FORK-39); a walk
+/// keeps at most `TermDictionary::num_blocks()` of them.
+#[cfg(feature = "quickwit")]
+pub use sstable::BLOCK_ENTRY_BYTES;
 use tantivy_fst::Automaton;
 
 use self::termdict::{

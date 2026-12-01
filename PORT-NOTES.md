@@ -333,3 +333,17 @@ FORK-1 is carried as a cherry-pick of upstream PR quickwit-oss/tantivy#3251 (df3
 
 ## FORK-34 (to implement in the P1 compile round)
 Make the merge dictionary-column length check (`> u32::MAX`, upstream #3169) a function and unit-test it at `u32::MAX` and `u32::MAX + 1` in `merge_dict_column.rs`. P1 exit criterion (docs/decisions/upstream-update.md).
+
+## Slice 59 warmup-pool accounting (owner rulings WARMUP-POOL-ACCOUNTING, REGEX-BUDGET, WARMUP-DESCRIPTOR-BOUND)
+
+- FORK-20: `tantivy-fst` comes from `indextables/tantivy-fst` branch `cleanroom/regex-budget`
+  (`607d4048`, the published 0.5.0 source plus `Regex::with_budget`), by git revision in
+  `Cargo.toml` and `sstable/Cargo.toml`. Embedders that also depend on crates.io `tantivy-fst`
+  route it to the same revision with `[patch.crates-io]`.
+- FORK-39: `warm_postings_automaton` hands posting-range descriptors through a bounded channel
+  (`POSTING_RANGE_CHANNEL_CAPACITY`, 64; storage `POSTING_RANGE_CHANNEL_BYTES`) whose send parks
+  the walking thread while the channel is full and fails once the receiver is gone; the
+  dictionary reader allocates its block list once at the selected block count
+  (`Dictionary::num_blocks`, `BLOCK_ENTRY_BYTES`, re-exported as
+  `tantivy::termdict::BLOCK_ENTRY_BYTES`). Tests: `descriptor_channel_tests`,
+  `dictionary::block_list_tests`.
