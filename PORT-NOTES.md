@@ -209,15 +209,54 @@ FORK-4:
   kept so a short column stays inside `reserve_column`'s bound). Behavior-neutral; perf
   on the indexing path should be re-benchmarked by upstream's `bench_column_values_*`.
 
+FORK-17 sstable:
+- `sstable/src/budgeted.rs` is the fork file unchanged. It calls
+  `zstd::zstd_safe::decompress_bound`, and `zstd_sys::{ZSTD_estimateDCtxSize,
+  ZSTD_initStaticDCtx, ZSTD_decompressDCtx, ZSTD_isError}` under zstd 0.14 /
+  zstd-safe 8 / zstd-sys 2.2: present by grep of the registry sources, signatures not
+  compiled. `decompress_bound`'s return type may differ between zstd-safe 7 and 8
+  (`Result<u64, ErrorCode>` assumed).
+- `sstable/src/delta.rs` test `test_block_compression_context_stays_within_its_estimate`:
+  `Compressor::context_mut().sizeof()` (marked in code). libzstd is 1.6.0 now: the
+  estimate must still dominate; if the test fails, the reservation in
+  `scratch::with_compression` is too small, which is an accounting bug, not a test bug.
+- `sstable/tests/budgeted_stream.rs` is the fork file unchanged: allocation-count
+  thresholds and the static DCtx size were measured against libzstd 1.5.7.
+  `sstable/tests/` did not exist upstream. It uses `common` and `zstd` (optional dep)
+  from an integration test.
+- `Writer::finish_block` + `add_flushed_block`: written against upstream's `Writer`
+  fields (unchanged names).
+
+FORK-17 columnar:
+- `columnar/src/columnar/base_directory.rs`: `parse_column_key_code` imported through
+  `super::` (`pub(crate) use` in `columnar/mod.rs`); `Version::allows_plain_codec`.
+  `DynamicColumnHandle` is built with the new `codec` field.
+- `columnar/src/columnar/footer.rs`: fork file unchanged; its unit test uses the
+  test-only `format_version::footer()`.
+- `columnar/src/columnar/writer/serializer.rs`: `VERSION_FOOTER_NUM_BYTES` replaces
+  `footer().len()` in the tail-length check; `debug_assert_eq!(base.codec(), Dictionary)`
+  in `insert_base_entries_from`.
+- `columnar/src/scratch.rs` is the fork's final file unchanged. Its FST stack bound
+  quotes tantivy-fst 0.5 internals (64-byte unfinished nodes, initial capacity 64):
+  upstream still pins `tantivy-fst = "0.5"`, re-check the minor version in Cargo.lock.
+- `columnar/tests/appending_serializer.rs`, `base_directory_stream.rs`,
+  `support/mod.rs`: fork files plus the plain/V3 tests and the `describe` arms. Their
+  allocation thresholds were measured on the fork base.
+- `src/fastfield/appending_tests.rs`: fork file with `set_fast(None)` replaced by
+  `set_fast_no_tokenizer()`. It leans on tantivy internals upstream reworked since
+  (`SegmentComponent`/plugin segment components, `Directory`, `AggContextParams`,
+  `searchable_segment_metas`, `relative_path`): each was grepped and still exists, none
+  compiled. If it resists, it is a test of the composed `.fast` file only; the columnar
+  tests cover the serializer itself.
+
 ## Progress log
 
 - [x] notes written
 - [x] FORK-2 (source + `columnar/tests/dictionary_column.rs`), uncompiled
 - [x] FORK-4 source, uncompiled
 - [x] FORK-4 tests (`columnar/tests/streaming_serializer.rs`, `streaming_allocations.rs`, optional index oracle test), uncompiled
-- [ ] FORK-17 sstable
-- [ ] FORK-17 columnar
-- [ ] FORK-17 tests
+- [x] FORK-17 sstable source + tests (152eb803), uncompiled
+- [x] FORK-17 columnar source + tests, uncompiled
 - [x] predecessor: `pub mod iterable` (d9384a75)
 - [x] predecessor: store block byte ranges (5919d870)
 - [x] predecessor: streamer panic fix (9816cf1a). Upstream had NOT fixed it: the rewritten
@@ -225,3 +264,41 @@ FORK-4:
   way as the fork (`unwrap_or(false)`): the stream ends. Review risk: an I/O or
   decompression error is swallowed as end-of-stream; upstream may prefer a fallible
   `advance`. The async/sync block loading itself already returns `io::Result`.
+
+## Where to resume
+
+All items are ported as code; nothing is compiled. Next steps, in order:
+
+1. `cargo check -p tantivy-sstable --all-features --tests`, then
+   `-p tantivy-columnar` with and without `plain_codec` / `zstd-compression`, then the
+   workspace. Fix compile errors guided by the PORT-CHECK list. Keep fixes in the commit
+   of the item they belong to (fixup commits are fine until the branch is reviewed).
+2. `cargo +nightly fmt` (upstream formats with nightly rustfmt; the ported files were
+   formatted for the fork base and edited by hand since).
+3. Run `cargo test -p tantivy-sstable --all-features` and `-p tantivy-columnar` (both
+   feature sets). Byte-parity tests (`streaming_serializer.rs`, `dictionary_column.rs`,
+   `appending_serializer.rs`, the optional-index oracle test) must pass unmodified: a
+   failure is a real format divergence. Allocation tests may need thresholds
+   re-measured, but only after the cause is understood (see invariants FORK-4.4,
+   FORK-17.2).
+4. Re-verify the zstd context estimates against libzstd 1.6.0 (two tests named above).
+5. Run `cargo test -p tantivy fastfield::appending_tests`.
+6. Cleanroom side (not started, not in this branch): `ColumnarWriter::serialize` gained
+   an argument; `DynamicColumn` gained variants; `ColumnBlockAccessor` moved; decide
+   whether the cleanroom needs `BaseDirectoryStream::codec()`; update
+   `docs/decisions/fork-contributions.md` rows FORK-1/2/4/17 once this branch is pinned.
+
+## Open questions
+
+- Row remapping with `record_dictionary_column`: refused today. Support it (permute
+  `row_ordinals` at serialize) or keep refusing?
+- Streamer panic fix: swallow the error as end-of-stream (ported as in the fork) or make
+  `Streamer::advance` report it? Upstream may ask for the latter.
+- `ColumnarSerializer::try_new_appending` refuses a V3 base. Appending to a base with
+  plain columns would need the output footer to be V3 and the plain key codes carried
+  through `insert_base_entries_from`; both are small, but nothing needs it yet.
+- `start_serialize_column*` narrowed to `pub(crate)`.
+- The reader side of `write_existing_column` on Str/Bytes decompresses dictionary blocks
+  through the stock `BlockReader` (zstd `Decompressor::new()` allocates its context
+  outside the Rust allocator). The reservation covers it only through the compression
+  context allowance in `sstable_bound`; unchanged from the fork, worth a reviewer's eye.

@@ -226,8 +226,13 @@ impl<W: Write> ColumnarSerializer<W> {
                 let dictionary_bytes = (0..values.len()).try_fold(0usize, |sum, i| {
                     crate::scratch::checked_bound(sum, values.bytes(i).len(), 1)
                 })?;
+                let max_term_len = (0..values.len())
+                    .map(|i| values.bytes(i).len())
+                    .max()
+                    .unwrap_or(0);
                 let _scratch = self.reserve_column(non_null)?;
-                let _dictionary = self.reserve_dictionary(dictionary_bytes, values.len())?;
+                let _dictionary =
+                    self.reserve_dictionary(dictionary_bytes, max_term_len, values.len())?;
                 let dictionary_scope = _dictionary.enter();
                 let mut mapping = vec![Self::NULL_ORDINAL; values.len()];
                 for ord in ordinals
@@ -310,7 +315,7 @@ impl<W: Write> ColumnarSerializer<W> {
         let _validation_scope = _validation.enter();
         self.check_order(name, ty)?;
         let _scratch = self.reserve_column(col.ords().values.num_vals() as usize)?;
-        let mut _dictionary = self.reserve_dictionary(0, col.num_terms())?;
+        let mut _dictionary = self.reserve_dictionary(0, 0, col.num_terms())?;
         let dictionary_scope = _dictionary.enter();
         self.check_num_rows(col.num_rows())?;
         let encoded_bytes = col.dictionary().num_bytes().get_bytes() as usize;
@@ -319,21 +324,29 @@ impl<W: Write> ColumnarSerializer<W> {
         // Reserve the encoded source, decoder blocks and largest possible reconstructed
         // key before opening a stream. Count decoded key lengths on a preflight replay;
         // multiplying the block bound by the term count would over-reserve quadratically.
+        // Reading builds no index: no key is inserted into an FST.
         _dictionary.grow_by(crate::scratch::sstable_bound(
             decoded_bytes,
+            0,
             col.num_terms(),
         )?)?;
         let mut preflight = col.dictionary().stream()?;
         let mut key_bytes = 0usize;
+        let mut max_key_len = 0usize;
         while preflight.advance() {
             if ty == ColumnType::Str {
                 std::str::from_utf8(preflight.key())
                     .map_err(|_| invalid("invalid UTF-8 string dictionary key"))?;
             }
             key_bytes = crate::scratch::checked_bound(key_bytes, preflight.key().len(), 1)?;
+            max_key_len = max_key_len.max(preflight.key().len());
         }
         drop(preflight);
-        _dictionary.grow_by(crate::scratch::sstable_bound(key_bytes, col.num_terms())?)?;
+        _dictionary.grow_by(crate::scratch::sstable_bound(
+            key_bytes,
+            max_key_len,
+            col.num_terms(),
+        )?)?;
         // Native dictionaries can contain unreferenced terms. Prune them just as record_bytes
         // would, and map ordinals without collecting the expanded rows.
         let mut mapping = vec![u64::MAX; col.num_terms()];

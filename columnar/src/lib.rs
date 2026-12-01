@@ -46,9 +46,10 @@ pub use column_values::{
     ColumnValues, EmptyColumnValues, MonotonicallyMappableToU64, MonotonicallyMappableToU128,
 };
 pub use columnar::{
-    CURRENT_VERSION, ColumnType, ColumnarReader, ColumnarSerializer, ColumnarWriter,
-    DictionaryValues, HasAssociatedColumnType, MergeRowOrder, ShuffleMergeOrder, StackMergeOrder,
-    StrColumnCodec, Version, compute_merged_term_ord_mapping, merge_columnar,
+    BaseDirectoryStream, CURRENT_VERSION, ColumnType, ColumnarFooter, ColumnarReader,
+    ColumnarSerializer, ColumnarWriter, DictionaryValues, HasAssociatedColumnType, MergeRowOrder,
+    ShuffleMergeOrder, StackMergeOrder, StrColumnCodec, Version, compute_merged_term_ord_mapping,
+    merge_columnar,
 };
 pub use scratch::{ScratchBudget, ScratchOwner};
 use sstable::VoidSSTable;
