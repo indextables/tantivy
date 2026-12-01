@@ -42,6 +42,7 @@ use merge::ValueMerger;
 
 mod block_match_automaton;
 mod budgeted;
+mod common_prefix;
 mod delta;
 mod dictionary;
 pub mod merge;
@@ -73,15 +74,7 @@ pub type TermOrdinal = u64;
 const DEFAULT_KEY_CAPACITY: usize = 50;
 const SSTABLE_VERSION: u32 = 3;
 
-/// Given two byte string returns the length of
-/// the longest common prefix.
-pub(crate) fn common_prefix_len(left: &[u8], right: &[u8]) -> usize {
-    left.iter()
-        .cloned()
-        .zip(right.iter().cloned())
-        .take_while(|(left, right)| left == right)
-        .count()
-}
+pub(crate) use self::common_prefix::common_prefix_len;
 
 #[derive(Debug, Copy, Clone)]
 pub struct SSTableDataCorruption;
@@ -405,6 +398,21 @@ mod test {
 
     use super::{MonotonicU64SSTable, SSTable, VoidMerge, VoidSSTable, common_prefix_len};
 
+    // (length, FNV-1a) of the dictionary, plain sstable and merged sstable built by
+    // `test_write_and_merge_output_unchanged`.
+    #[cfg(not(feature = "zstd-compression"))]
+    const GOLDEN_PLAIN: [(usize, u64); 3] = [
+        (2132314, 4289594006430995840),
+        (2091308, 10503661963274052719),
+        (4233625, 16739717344305855177),
+    ];
+    #[cfg(feature = "zstd-compression")]
+    const GOLDEN_ZSTD: [(usize, u64); 3] = [
+        (1539546, 5745803978340770535),
+        (1534990, 4225723435610232318),
+        (3109236, 2465464385849466922),
+    ];
+
     fn aux_test_common_prefix_len(left: &str, right: &str, expect_len: usize) {
         assert_eq!(
             common_prefix_len(left.as_bytes(), right.as_bytes()),
@@ -422,6 +430,101 @@ mod test {
         aux_test_common_prefix_len("", "ab", 0);
         aux_test_common_prefix_len("ab", "abc", 2);
         aux_test_common_prefix_len("abde", "abce", 2);
+    }
+
+    /// Deterministic sorted, deduplicated keys exercising every prefix length up to 300 bytes:
+    /// shared prefixes, non-ASCII and 0x00/0xFF bytes, long keys spanning many blocks.
+    fn golden_keys(seed: u64, num_keys: usize) -> Vec<Vec<u8>> {
+        let mut state = seed;
+        let mut next = move || {
+            // SplitMix64.
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let alphabet: &[u8] = b"\x00ab\x7f\xc3\xa9\xff";
+        let mut keys: Vec<Vec<u8>> = Vec::with_capacity(num_keys);
+        let mut previous: Vec<u8> = Vec::new();
+        for _ in 0..num_keys {
+            let r = next();
+            let keep = if previous.is_empty() {
+                0
+            } else {
+                (r as usize % (previous.len() + 1)).min(previous.len())
+            };
+            let mut key = previous[..keep].to_vec();
+            let add = match (r >> 16) % 8 {
+                0 => 300,
+                1 | 2 => ((r >> 24) % 40) as usize,
+                _ => ((r >> 24) % 12) as usize,
+            };
+            for i in 0..add {
+                let r = next();
+                key.push(if i % 3 == 0 {
+                    (r >> 8) as u8
+                } else {
+                    alphabet[(r % alphabet.len() as u64) as usize]
+                });
+            }
+            previous = key.clone();
+            keys.push(key);
+        }
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &b| {
+            (hash ^ b as u64).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    /// Byte parity of the write and merge paths with the byte-at-a-time `common_prefix_len`.
+    /// The digests were recorded with the original implementation (base f82f2bc0).
+    #[test]
+    fn test_write_and_merge_output_unchanged() {
+        let keys_a = golden_keys(1, 40_000);
+        let keys_b = golden_keys(2, 40_000);
+        let write = |keys: &[Vec<u8>]| {
+            let mut builder = Dictionary::<MonotonicU64SSTable>::builder(Vec::new()).unwrap();
+            for (i, key) in keys.iter().enumerate() {
+                builder.insert(key, &(i as u64 * 3)).unwrap();
+            }
+            builder.finish().unwrap()
+        };
+        let write_void = |keys: &[Vec<u8>]| {
+            let mut buffer = Vec::new();
+            let mut writer = VoidSSTable::writer(&mut buffer);
+            for key in keys {
+                writer.insert(key, &()).unwrap();
+            }
+            writer.finish().unwrap();
+            buffer
+        };
+        let dict_a = write(&keys_a);
+        let void_a = write_void(&keys_a);
+        let void_b = write_void(&keys_b);
+        let mut merged = Vec::new();
+        VoidSSTable::merge(
+            vec![OwnedBytes::new(void_a.clone()), OwnedBytes::new(void_b)],
+            &mut merged,
+            VoidMerge,
+        )
+        .unwrap();
+        let digests = [
+            (dict_a.len(), fnv1a(&dict_a)),
+            (void_a.len(), fnv1a(&void_a)),
+            (merged.len(), fnv1a(&merged)),
+        ];
+        println!("golden digests: {digests:?}");
+        #[cfg(not(feature = "zstd-compression"))]
+        let expected: [(usize, u64); 3] = GOLDEN_PLAIN;
+        #[cfg(feature = "zstd-compression")]
+        let expected: [(usize, u64); 3] = GOLDEN_ZSTD;
+        assert_eq!(digests, expected);
     }
 
     #[test]
