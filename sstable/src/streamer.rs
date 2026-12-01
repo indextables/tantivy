@@ -285,7 +285,8 @@ where
 
     #[inline(always)]
     fn advance_delta_reader(&mut self) -> bool {
-        if !self.delta_reader.advance().unwrap() {
+        // A block that cannot be read or decoded ends the stream instead of panicking.
+        if !self.delta_reader.advance().unwrap_or(false) {
             return false;
         }
         // An automaton prunes whole blocks, so the ordinal is not simply the previous one
