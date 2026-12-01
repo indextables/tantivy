@@ -163,15 +163,28 @@ See the bottom section "Progress log"; it is updated with every commit.
 
 (filled in as the port proceeds)
 
+FORK-2:
+- `columnar/src/columnar/writer/mod.rs` `validate_dictionary_columns`: `ArenaHashMap::get::<StrOrBytesColumnWriter>`
+  needs `StrOrBytesColumnWriter: Copy + 'static` (it is read with `read` elsewhere, so it should be).
+- `columnar/tests/dictionary_column.rs`: the allocation-counting test
+  `the_cost_per_row_is_one_ordinal` has thresholds measured at 129c40f8; re-measure.
+  The test file sets a `#[global_allocator]`; `columnar/tests/` did not exist upstream.
+- `the_columnar_keeps_the_version_without_plain_columns` reads the version from the last
+  8 bytes (version LE u32, then 4 magic bytes).
+
 ## Progress log
 
 - [x] notes written
-- [ ] FORK-2
+- [x] FORK-2 (source + `columnar/tests/dictionary_column.rs`), uncompiled
 - [ ] FORK-4 (source)
 - [ ] FORK-4 (tests)
 - [ ] FORK-17 sstable
 - [ ] FORK-17 columnar
 - [ ] FORK-17 tests
-- [ ] predecessor: `pub mod iterable`
-- [ ] predecessor: store block byte ranges
-- [ ] predecessor: streamer panic fix
+- [x] predecessor: `pub mod iterable` (d9384a75)
+- [x] predecessor: store block byte ranges (5919d870)
+- [x] predecessor: streamer panic fix (9816cf1a). Upstream had NOT fixed it: the rewritten
+  `Streamer::advance_delta_reader` still unwrapped `DeltaReader::advance`. Fixed the same
+  way as the fork (`unwrap_or(false)`): the stream ends. Review risk: an I/O or
+  decompression error is swallowed as end-of-stream; upstream may prefer a fallible
+  `advance`. The async/sync block loading itself already returns `io::Result`.
