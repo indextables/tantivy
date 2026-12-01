@@ -186,11 +186,14 @@ has no warnings in the changed files; fmt clean.
 | FORK-42 | SimpleTokenizer ASCII fast path (#403 SIMD-3) | yes | `SimpleTokenStream` classifies text 64 bytes at a time into ASCII-alnum / non-ASCII bitmasks (safe SWAR, no `unsafe`, all targets) and finds token boundaries with `trailing_zeros`; non-ASCII chars keep the char-based path. Tokens, offsets and positions identical to the old stream (proptests against the old implementation, exhaustive per-byte and per-char tests). Indicative: 1.16x on English alone, 0.87x on non-Latin text alone; 1.36x on English on top of FORK-43. |
 | FORK-43 | SimpleTokenizer: memoized `char::is_alphanumeric` for the BMP (#403 SIMD-3) | yes | 8 KiB static bitmap of `char::is_alphanumeric` for U+0000..=U+FFFF, filled lazily from std itself (exact by construction, follows the toolchain's Unicode version; checked for every char; lock-free fill with Release/Acquire). Removes the 40-75 ns table search per non-ASCII char. Indicative: 5.3x on non-Latin text and 1.13x on English alone; with FORK-42, 4.1x and 1.54x. Independent of FORK-42. |
 
-## Open questions
+## Coordinator decisions (2026-12-01, on `9a3b0c52`)
 
-- Upstream order: FORK-43 is the bigger and simpler win and does not depend on FORK-42.
-  FORK-42 alone slows non-ASCII text (0.87x), so proposing FORK-43 first, or the two
-  together, avoids a PR that regresses non-Latin languages. On this branch the commits
-  are in the order asked (FORK-42 first).
-- Is FORK-42's 1.36x on English (on top of FORK-43) worth its non-ASCII cost (0.401 vs
-  0.309 ms with the cache)? The workstation A/B should decide; the bench has both corpora.
+- FORK-43 (the `is_alphanumeric` cache) goes upstream first, as its own PR.
+- FORK-42 is never proposed on its own: alone it slows non-Latin text.
+- The workstation A/B decides FORK-42: FORK-42 + FORK-43 against FORK-43 alone, on both
+  corpora (`simple-tokenize-alice`, `simple-tokenize-non-ascii`). FORK-42 is kept only if
+  it wins on English without slowing non-ASCII text beyond noise, or if a variant
+  recovers the non-ASCII cost.
+- No squashed branch for now; squash when an upstream PR is approved.
+- Bench method: separate `cargo bench` runs in the cloud container drifted by up to
+  +-30%; compare variants with per-variant binaries run interleaved.
