@@ -12,7 +12,7 @@ Every place that may not compile, or whose behavior needs a run to confirm, is m
 
 | Item | Fork commits | Scope |
 |---|---|---|
-| FORK-1 | 7da382b9 | NOT ported: upstream PR #3251 carries it |
+| FORK-1 | 7da382b9 | carried as upstream #3251 cherry-pick 6b0d98a4 (drop when #3251 merges) |
 | FORK-2 | 5997266c, 99815278 | `ColumnarWriter::record_dictionary_column` |
 | FORK-4 | 90f9cb25, d9514a0f, ba2b6ac0 | public `ColumnarSerializer`, `ScratchBudget`, `DictionaryValues` |
 | FORK-17 | 262c99d1, b0eb1513, 00adb16c, e6d15fec, 063a21de | `sstable::BudgetedBlockStream`, `Writer::finish_block`, `ColumnarFooter`, `BaseDirectoryStream`, appending serializer |
@@ -305,3 +305,6 @@ All items are ported as code; nothing is compiled. Next steps, in order:
 
 ## FORK-1 (added by the coordinator)
 FORK-1 is carried as a cherry-pick of upstream PR quickwit-oss/tantivy#3251 (df3c80e4, `-x`), because #3251 is still open and the P1 exit criterion requires the debug `seek_danger` regression to pass on the chosen head. Drop this commit when #3251 merges and the pin moves past it.
+
+## FORK-34 (to implement in the P1 compile round)
+Make the merge dictionary-column length check (`> u32::MAX`, upstream #3169) a function and unit-test it at `u32::MAX` and `u32::MAX + 1` in `merge_dict_column.rs`. P1 exit criterion (docs/decisions/upstream-update.md).
