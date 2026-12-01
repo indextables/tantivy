@@ -776,74 +776,245 @@ mod descriptor_channel_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use futures::StreamExt;
-
     use super::*;
 
-    /// Ranges far enough apart that none coalesces with the next.
-    fn apart(n: usize, produced: Arc<AtomicUsize>) -> impl Iterator<Item = Range<usize>> {
-        (0..n).map(move |i| {
-            produced.fetch_add(1, Ordering::SeqCst);
-            let start = i * (MERGE_HOLES_UNDER_BYTES + 1000);
-            start..start + 1
-        })
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    use std::task::{Poll, Waker};
+
+    use common::HasLen;
+
+    use crate::postings::TermInfo;
+    use crate::schema::IndexRecordOption;
+    use crate::termdict::{TermDictionary, TermDictionaryBuilder};
+
+    /// More matched terms than the channel and the downloads in flight can hold at once.
+    const TERMS: usize = 200;
+
+    /// A gate async reads wait at until it opens.
+    #[derive(Default)]
+    struct Gate {
+        open: AtomicBool,
+        waiting: Mutex<Vec<Waker>>,
     }
 
-    fn wait_for(cond: impl Fn() -> bool) {
-        for _ in 0..200 {
+    impl Gate {
+        async fn pass(&self) {
+            std::future::poll_fn(|cx| {
+                if self.open.load(Ordering::SeqCst) {
+                    return Poll::Ready(());
+                }
+                self.waiting.lock().unwrap().push(cx.waker().clone());
+                if self.open.load(Ordering::SeqCst) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+
+        fn open(&self) {
+            self.open.store(true, Ordering::SeqCst);
+            for waker in self.waiting.lock().unwrap().drain(..) {
+                waker.wake();
+            }
+        }
+    }
+
+    /// A postings file of `len` bytes whose async reads (the warmup's downloads) wait at the
+    /// gate and are counted; its bytes are zeros, never allocated beyond what a read returns.
+    struct VirtualPostings {
+        len: usize,
+        gate: Arc<Gate>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl std::fmt::Debug for VirtualPostings {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "VirtualPostings({})", self.len)
+        }
+    }
+
+    impl HasLen for VirtualPostings {
+        fn len(&self) -> usize {
+            self.len
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FileHandle for VirtualPostings {
+        fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+            Ok(OwnedBytes::new(vec![0u8; range.len()]))
+        }
+
+        async fn read_bytes_async(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.gate.pass().await;
+            Ok(OwnedBytes::new(vec![0u8; range.len()]))
+        }
+    }
+
+    /// An inverted index of `TERMS` matched terms (keys ending in `a`), each followed by an
+    /// unmatched term whose posting list is longer than the hole the walk merges, so no matched
+    /// posting list coalesces with the next and each is its own descriptor. (Posting lists are
+    /// contiguous in the postings file: only unmatched lists make gaps.)
+    fn spread_index(gate: Arc<Gate>, reads: Arc<AtomicUsize>) -> InvertedIndexReader {
+        let mut builder = TermDictionaryBuilder::create(Vec::new()).unwrap();
+        let gap = MERGE_HOLES_UNDER_BYTES + 1000;
+        let mut offset = 0;
+        for i in 0..TERMS {
+            for (suffix, len) in [("a", 16), ("b", gap)] {
+                let info = TermInfo {
+                    doc_freq: 1,
+                    postings_range: offset..offset + len,
+                    positions_range: 0..0,
+                };
+                builder.insert(format!("k{i:05}{suffix}").as_bytes(), &info).unwrap();
+                offset += len;
+            }
+        }
+        let termdict = TermDictionary::open(FileSlice::from(builder.finish().unwrap())).unwrap();
+        let postings = FileSlice::new(Arc::new(VirtualPostings {
+            len: 8 + offset,
+            gate,
+            reads,
+        }));
+        InvertedIndexReader::new(termdict, postings, FileSlice::empty(), IndexRecordOption::Basic)
+            .unwrap()
+    }
+
+    /// Matches the keys that end in `a`.
+    #[derive(Clone, Copy)]
+    struct EndsInA;
+
+    impl Automaton for EndsInA {
+        type State = u8;
+
+        fn start(&self) -> u8 {
+            0
+        }
+
+        fn is_match(&self, last: &u8) -> bool {
+            *last == b'a'
+        }
+
+        fn accept(&self, _last: &u8, byte: u8) -> u8 {
+            byte
+        }
+    }
+
+    const PENDING: u8 = 0;
+    const CLAIMED: u8 = 1;
+
+    /// An executor over a one-worker pool whose tasks carry a claim guard: the worker claims a
+    /// task (pending to claimed) before running it and skips it when its result is no longer
+    /// wanted, as quickwit's search pool does (FORK-37).
+    fn one_worker_executor(
+        pool: Arc<rayon::ThreadPool>,
+    ) -> impl FnOnce(
+        Box<dyn FnOnce() -> io::Result<()> + Send>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send>> {
+        move |task| {
+            let guard = Arc::new(std::sync::atomic::AtomicU8::new(PENDING));
+            let (tx, rx) = futures::channel::oneshot::channel();
+            pool.spawn(move || {
+                if tx.is_canceled() {
+                    return;
+                }
+                if guard
+                    .compare_exchange(PENDING, CLAIMED, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = tx.send(task());
+            });
+            Box::pin(async move { rx.await.map_err(|_| io::Error::other("the task was skipped"))? })
+        }
+    }
+
+    /// Whether the pool's one worker is free: a probe task runs within the wait.
+    fn worker_free(pool: &rayon::ThreadPool, wait: Duration) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.spawn(move || {
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(wait).is_ok()
+    }
+
+    fn wait_for(what: &str, cond: impl Fn() -> bool) {
+        for _ in 0..500 {
             if cond() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("condition not reached");
+        panic!("timed out waiting for {what}");
     }
 
-    /// One sender with no spare slot: the walk stops while the channel is full, and taking one
-    /// descriptor (a slow read released) resumes it.
+    /// The real warmup on a one-worker pool with a claim guard: the walk occupies the sole worker
+    /// and fills the descriptor channel while the downloads are held at their first reads; the
+    /// downloads need no worker, so releasing the reads lets them drain the channel and the walk
+    /// end, and every posting list is read (CORE-SRCH-RES-026).
     #[test]
-    fn a_full_channel_holds_the_walk_and_a_released_read_resumes_it() {
-        let (sender, mut receiver) = posting_range_channel(0);
-        let produced = Arc::new(AtomicUsize::new(0));
-        let p = produced.clone();
-        let walk = std::thread::spawn(move || send_coalesced_posting_ranges(apart(6, p), sender));
-        // One descriptor fills the channel; the walk produces at most the next one and waits.
-        wait_for(|| produced.load(Ordering::SeqCst) >= 2);
-        std::thread::sleep(Duration::from_millis(100));
-        let held = produced.load(Ordering::SeqCst);
-        assert!(
-            held <= 3,
-            "the walk ran ahead of a full channel: {held} produced"
-        );
-        assert_eq!(futures::executor::block_on(receiver.next()), Some(0..1));
-        wait_for(|| produced.load(Ordering::SeqCst) > held);
-        let rest: Vec<_> = futures::executor::block_on(receiver.collect::<Vec<_>>());
-        assert_eq!(rest.len(), 5);
-        walk.join().unwrap().unwrap();
-    }
-
-    /// Dropping the receiver wakes the waiting sender, which fails, so its closure ends and
-    /// releases what it holds.
-    #[test]
-    fn dropping_the_receiver_wakes_a_waiting_sender() {
-        let (sender, receiver) = posting_range_channel(0);
-        let produced = Arc::new(AtomicUsize::new(0));
-        let p = produced.clone();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let result = send_coalesced_posting_ranges(apart(6, p), sender);
-            done_tx.send(result.is_err()).unwrap();
+    fn the_walk_on_the_sole_worker_waits_for_held_downloads_that_need_no_worker() {
+        let gate = Arc::new(Gate::default());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = spread_index(gate.clone(), reads.clone());
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
+        let executor = one_worker_executor(pool.clone());
+        let warm = std::thread::spawn(move || {
+            futures::executor::block_on(
+                reader.warm_postings_automaton(EndsInA, executor),
+            )
         });
-        wait_for(|| produced.load(Ordering::SeqCst) >= 2);
+        wait_for("the first held download", || reads.load(Ordering::SeqCst) >= 1);
         assert!(
-            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
-            "the sender waits on the full channel"
+            !worker_free(&pool, Duration::from_millis(300)),
+            "the walk holds the sole worker, waiting on the full channel"
         );
-        drop(receiver);
-        assert_eq!(
-            done_rx.recv_timeout(Duration::from_secs(5)),
-            Ok(true),
-            "woken, and failed"
+        let held = reads.load(Ordering::SeqCst);
+        assert!(
+            held <= 5,
+            "only the downloads in flight have started: {held}"
+        );
+        gate.open();
+        assert!(warm.join().unwrap().unwrap(), "postings were found");
+        assert_eq!(reads.load(Ordering::SeqCst), TERMS, "every posting list was read");
+        assert!(worker_free(&pool, Duration::from_secs(5)), "the walk ended");
+    }
+
+    /// Dropping the warmup while its walk waits on the full channel on the sole worker drops the
+    /// channel's receiver, which wakes the walk: its closure fails and ends, freeing the worker
+    /// (CORE-SRCH-RES-026, CORE-SRCH-WARM-018).
+    #[test]
+    fn dropping_the_warmup_frees_the_worker_its_waiting_walk_holds() {
+        let gate = Arc::new(Gate::default());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = spread_index(gate, reads.clone());
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
+        let executor = one_worker_executor(pool.clone());
+        let (cancel_tx, cancel_rx) = futures::channel::oneshot::channel::<()>();
+        let warm = std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                let warm = std::pin::pin!(
+                    reader.warm_postings_automaton(EndsInA, executor)
+                );
+                // Dropped here when the cancellation comes first.
+                let _ = futures::future::select(warm, cancel_rx).await;
+            })
+        });
+        wait_for("the first held download", || reads.load(Ordering::SeqCst) >= 1);
+        assert!(
+            !worker_free(&pool, Duration::from_millis(300)),
+            "the walk holds the sole worker"
+        );
+        cancel_tx.send(()).unwrap();
+        warm.join().unwrap();
+        assert!(
+            worker_free(&pool, Duration::from_secs(5)),
+            "the walk's closure ended once the warmup was dropped"
         );
     }
 
