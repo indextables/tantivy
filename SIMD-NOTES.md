@@ -192,8 +192,7 @@ scores per doc from fieldnorms on both paths.
 - MSRV (resolved by the coordinator): the target is tantivy's own `rust-version = "1.91"`,
   and `Cargo.toml` stays unchanged. The 1.99 in the brief is the indextables workspace
   MSRV; 1.100.1 is only the toolchain P1 was built with. This change builds on stable
-  1.97.0 and uses no language or library feature newer than 1.91. It was not compiled
-  with a 1.91 toolchain.
+  1.97.0, and `cargo +1.91 check -p tantivy --all-targets` is clean on Rust 1.91.
 - The test-only switch is a thread-local read in `use_block_remap` under `cfg(test)`;
   upstream may prefer another way to force the per-doc path in tests.
 - aarch64: `cargo clippy -p tantivy --lib --target aarch64-unknown-linux-gnu
