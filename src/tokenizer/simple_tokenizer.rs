@@ -39,8 +39,8 @@ impl SimpleTokenStream<'_> {
     ///
     /// ASCII bytes are classified 64 at a time by [`AsciiBlock`] and skipped with bit
     /// operations. A non-ASCII char is decoded and classified by
-    /// [`alnum_cache::is_alphanumeric`], which equals `char::is_alphanumeric`. For an
-    /// ASCII char, `char::is_alphanumeric` and `u8::is_ascii_alphanumeric` agree.
+    /// `char::is_alphanumeric`, as before. For an ASCII char, `char::is_alphanumeric` and
+    /// `u8::is_ascii_alphanumeric` agree.
     #[inline]
     fn skip_while<const ALNUM: bool>(&mut self, mut pos: usize) -> usize {
         let text = self.text;
@@ -63,17 +63,30 @@ impl SimpleTokenStream<'_> {
                 return stop;
             }
             // `stop` is the first byte of a non-ASCII char: everything skipped so far
-            // was whole ASCII bytes or whole chars.
+            // was whole ASCII bytes or whole chars. Classify chars one by one until the
+            // run ends or an ASCII char takes the block scan back.
             pos = stop;
             for c in text[pos..].chars() {
                 if c.is_ascii() {
                     break;
                 }
-                if alnum_cache::is_alphanumeric(c) != ALNUM {
+                if c.is_alphanumeric() != ALNUM {
                     return pos;
                 }
                 pos += c.len_utf8();
             }
+        }
+    }
+
+    /// Length in bytes of the char starting at `pos`, a char boundary below
+    /// `text.len()`, read from its UTF-8 leading byte.
+    #[inline]
+    fn char_len_at(&self, pos: usize) -> usize {
+        match self.text.as_bytes()[pos] {
+            0x00..=0x7f => 1,
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            _ => 4,
         }
     }
 }
@@ -87,8 +100,15 @@ impl TokenStream for SimpleTokenStream<'_> {
             self.offset = offset_from;
             return false;
         }
-        let offset_to = self.skip_while::<true>(offset_from);
-        self.offset = offset_to;
+        // The char at `offset_from` is alphanumeric: search for the end after it.
+        let offset_to = self.skip_while::<true>(offset_from + self.char_len_at(offset_from));
+        // The char at `offset_to`, if any, is not alphanumeric: the next search starts
+        // after it. Each char is classified once, as in the char-based stream.
+        self.offset = if offset_to < self.text.len() {
+            offset_to + self.char_len_at(offset_to)
+        } else {
+            offset_to
+        };
         self.token.offset_from = offset_from;
         self.token.offset_to = offset_to;
         self.token.text.push_str(&self.text[offset_from..offset_to]);
@@ -177,11 +197,9 @@ impl AsciiBlock {
 /// `classify(block) -> (alnum, non_ascii)`: bit `i` of `alnum` is set iff `block[i]` is
 /// ASCII alphanumeric, bit `i` of `non_ascii` iff `block[i] >= 0x80`.
 ///
-/// Dispatch: on x86_64, SSE2 is part of the target's baseline (every x86_64 CPU has
-/// it), so the SSE2 kernel is selected at compile time by `target_feature = "sse2"`
-/// and cannot execute an unsupported instruction. Everywhere else (aarch64 included)
-/// the SWAR kernel, 8 bytes per `u64` in safe code, is used. Both are tested against
-/// [`classify_scalar`](classify::classify_scalar).
+/// SWAR ("SIMD within a register"): 8 bytes per `u64`, in safe code, on every target.
+/// No target-specific intrinsics, so no runtime CPU dispatch and no `unsafe`. Tested
+/// against [`classify_scalar`](classify::classify_scalar).
 mod classify {
     /// Byte-at-a-time reference implementation.
     #[cfg(test)]
@@ -226,10 +244,9 @@ mod classify {
         ((high_bits >> 7) & LO).wrapping_mul(0x0102_0408_1020_4080) >> 56
     }
 
-    /// 8 bytes per `u64`, in safe code.
+    /// 8 bytes per `u64`.
     #[inline]
-    #[cfg_attr(all(target_arch = "x86_64", target_feature = "sse2"), allow(dead_code))]
-    pub(super) fn classify_swar(block: &[u8; 64]) -> (u64, u64) {
+    pub(super) fn classify(block: &[u8; 64]) -> (u64, u64) {
         let mut alnum = 0u64;
         let mut non_ascii = 0u64;
         for (i, chunk) in block.chunks_exact(8).enumerate() {
@@ -239,113 +256,6 @@ mod classify {
         }
         (alnum, non_ascii)
     }
-
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-    pub(super) use classify_swar as classify;
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    pub(super) use sse2::classify_sse2 as classify;
-
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    mod sse2 {
-        use std::arch::x86_64::{
-            __m128i, _mm_and_si128, _mm_cmpgt_epi8, _mm_cmplt_epi8, _mm_loadu_si128,
-            _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
-        };
-
-        /// 16 bytes per SSE2 register.
-        #[inline]
-        pub(in super::super) fn classify_sse2(block: &[u8; 64]) -> (u64, u64) {
-            // SAFETY: this module only exists under `cfg(target_feature = "sse2")`, so
-            // every CPU this binary can run on has SSE2.
-            unsafe { classify_sse2_impl(block) }
-        }
-
-        /// Lanes set where the byte of `v`, read as `i8`, is in `lo..=hi`.
-        /// `lo` and `hi` must be in `1..=0x7e`. The compares are signed: a non-ASCII
-        /// byte is negative, so it is below every such bound and never in range.
-        #[inline]
-        #[target_feature(enable = "sse2")]
-        fn in_range(v: __m128i, lo: u8, hi: u8) -> __m128i {
-            _mm_and_si128(
-                _mm_cmpgt_epi8(v, _mm_set1_epi8(lo as i8 - 1)),
-                _mm_cmplt_epi8(v, _mm_set1_epi8(hi as i8 + 1)),
-            )
-        }
-
-        #[inline]
-        #[target_feature(enable = "sse2")]
-        fn classify_sse2_impl(block: &[u8; 64]) -> (u64, u64) {
-            let mut alnum = 0u64;
-            let mut non_ascii = 0u64;
-            for (i, chunk) in block.chunks_exact(16).enumerate() {
-                // SAFETY: `chunk` is 16 readable bytes and `_mm_loadu_si128` has no
-                // alignment requirement.
-                let v = unsafe { _mm_loadu_si128(chunk.as_ptr() as *const __m128i) };
-                // Letters fold onto 'a'..='z' with `| 0x20`. A non-ASCII byte keeps
-                // its high bit through the fold, so it stays negative.
-                let folded = _mm_or_si128(v, _mm_set1_epi8(0x20));
-                let is_alnum = _mm_or_si128(in_range(folded, b'a', b'z'), in_range(v, b'0', b'9'));
-                // `_mm_movemask_epi8` gathers the high bit of each byte; the `u16`
-                // cast drops the (zero) upper bits of the `i32`.
-                alnum |= u64::from(_mm_movemask_epi8(is_alnum) as u16) << (16 * i);
-                non_ascii |= u64::from(_mm_movemask_epi8(v) as u16) << (16 * i);
-            }
-            (alnum, non_ascii)
-        }
-    }
-}
-
-/// `char::is_alphanumeric` for non-ASCII chars, memoized for the Basic Multilingual
-/// Plane.
-///
-/// `char::is_alphanumeric` searches two Unicode tables; for common punctuation such as
-/// `’` or `—` that costs tens of nanoseconds per char, more than the rest of the
-/// tokenizer per token. This cache stores the answer as one bit per code point
-/// U+0000..=U+FFFF (8 KiB), filled lazily 64 code points at a time *by calling
-/// `char::is_alphanumeric`*, so it returns exactly what the standard library linked into
-/// this binary returns. Chars above U+FFFF call `char::is_alphanumeric` directly.
-///
-/// Concurrency: filling is idempotent (a pure function of the chunk), so two threads
-/// filling the same chunk store the same value. A chunk's bits are stored before its
-/// `FILLED` flag is set with `Release`; a reader that sees the flag with `Acquire` sees
-/// the bits.
-mod alnum_cache {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    const CHUNKS: usize = 0x1_0000 / 64;
-    static BITS: [AtomicU64; CHUNKS] = [const { AtomicU64::new(0) }; CHUNKS];
-    static FILLED: [AtomicU64; CHUNKS / 64] = [const { AtomicU64::new(0) }; CHUNKS / 64];
-
-    #[inline]
-    pub(super) fn is_alphanumeric(c: char) -> bool {
-        let code = c as u32;
-        if code >= 0x1_0000 {
-            return c.is_alphanumeric();
-        }
-        let chunk = (code / 64) as usize;
-        let filled = (FILLED[chunk / 64].load(Ordering::Acquire) >> (chunk % 64)) & 1 != 0;
-        let bits = if filled {
-            BITS[chunk].load(Ordering::Relaxed)
-        } else {
-            fill(chunk)
-        };
-        (bits >> (code % 64)) & 1 != 0
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn fill(chunk: usize) -> u64 {
-        let mut bits = 0u64;
-        for i in 0..64u32 {
-            // Surrogates (U+D800..=U+DFFF) are not chars; they are never looked up.
-            if char::from_u32(chunk as u32 * 64 + i).is_some_and(char::is_alphanumeric) {
-                bits |= 1 << i;
-            }
-        }
-        BITS[chunk].store(bits, Ordering::Relaxed);
-        FILLED[chunk / 64].fetch_or(1 << (chunk % 64), Ordering::Release);
-        bits
-    }
 }
 
 #[cfg(test)]
@@ -354,7 +264,7 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use super::{alnum_cache, classify};
+    use super::classify;
     use crate::tokenizer::tests::assert_token;
     use crate::tokenizer::{SimpleTokenizer, TextAnalyzer, Token, TokenStream, Tokenizer};
 
@@ -507,7 +417,8 @@ mod tests {
         }
     }
 
-    /// Every byte value at every position of a block, over three fills.
+    /// Every byte value at every position of a block, over three fills, against the
+    /// byte-at-a-time reference.
     #[test]
     fn test_classify_kernels_exhaustive_bytes() {
         for fill in [b'a', b' ', 0xC3] {
@@ -523,41 +434,7 @@ mod tests {
 
     fn check_kernels(block: &[u8; 64]) {
         let expected = classify::classify_scalar(block);
-        assert_eq!(classify::classify_swar(block), expected, "{block:?}");
         assert_eq!(classify::classify(block), expected, "{block:?}");
-    }
-
-    #[test]
-    fn test_alnum_cache_matches_std_for_every_char() {
-        // Run twice: the first pass fills the cache, the second reads it.
-        for _ in 0..2 {
-            for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
-                assert_eq!(
-                    alnum_cache::is_alphanumeric(c),
-                    c.is_alphanumeric(),
-                    "{c:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_alnum_cache_concurrent_fill() {
-        let threads: Vec<_> = (0..4)
-            .map(|t| {
-                std::thread::spawn(move || {
-                    // Different threads walk the planes in different orders.
-                    for code in (0..0x1_0000u32).map(|i| (i * 7919 + t * 4099) % 0x1_0000) {
-                        if let Some(c) = char::from_u32(code) {
-                            assert_eq!(alnum_cache::is_alphanumeric(c), c.is_alphanumeric());
-                        }
-                    }
-                })
-            })
-            .collect();
-        for thread in threads {
-            thread.join().unwrap();
-        }
     }
 
     /// Every char up to U+FFFF and a sample above, alone and between ASCII letters.
