@@ -159,11 +159,16 @@ each, base `c369041` (FORK-41 + FORK-46) vs this branch.
 
 | Item | Branch | Upstreamable | Summary |
 |---|---|---|---|
-| FORK-47 | `cleanroom/merge-positions-block` | yes | Merge: extend the stacked-merge block path (FORK-41) to fields with positions. Each 128-doc block's stored position deltas are read in one `PositionReader::read` and written in one call, skipping the per-doc absolute/delta round trip. Byte-identical output, property-tested against the per-doc path at serializer and whole-merge level (deletes, sorted index, JSON, mixed record options, empty segments, long docs). Indicative 4.6–6.1x on whole merges of positions fields; the unique-terms case is unchanged. No unsafe, no new dependencies. Depends on FORK-41 (and merges FORK-46). |
+| FORK-47 | `cleanroom/merge-positions-block` | yes | Merge: extend the stacked-merge block path (FORK-41) to fields with positions. Each 128-doc block's stored position deltas are read in one `PositionReader::read` and written in one call, skipping the per-doc absolute/delta round trip. Byte-identical output, property-tested against the per-doc path at serializer and whole-merge level (deletes, sorted index, JSON, mixed record options, empty segments, long docs). Indicative 4.6–6.1x on whole merges of positions fields; the unique-terms case is unchanged. No unsafe, no new dependencies. Depends on FORK-41: proposed upstream only after FORK-41 is accepted (coordinator ruling). Merges FORK-46. Merge gated on workstation verification of the speed-up. |
 
-## Open questions
+## Decisions
 
-- Upstream order: FORK-47 builds on FORK-41's `write_offset_postings` and
-  `write_docs_with_offset`, so as an upstream PR it either follows FORK-41 or carries it.
-- `MAX_POSITIONS_PER_READ` (16,384 values, 64 KiB) is a judgment call. Any value gives
-  identical bytes; only peak buffer size and the number of reads change.
+- Upstream order (coordinator): FORK-47 follows FORK-41 and is proposed only after
+  FORK-41 is accepted. It builds on FORK-41's `write_offset_postings` and
+  `write_docs_with_offset`.
+- `MAX_POSITIONS_PER_READ` (16,384 values, 64 KiB) stays as is (coordinator). Any value
+  gives identical bytes; only peak buffer size and the number of reads change.
+- Owner rule: no fork performance change merges until its speed-up is verified on the
+  workstation with paired, interleaved, pinned runs. The FORK-41, FORK-46 and FORK-47
+  merge A/Bs are queued there; a change that does not verify is dropped. The numbers in
+  this file are indicative only until then.
