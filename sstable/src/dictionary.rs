@@ -303,6 +303,28 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
             })
     }
 
+    /// The block entries a reader of `key_range` under `automaton` keeps, allocated once at this
+    /// count (FORK-39; each costs [`crate::BLOCK_ENTRY_BYTES`]): 0 when the automaton matches
+    /// every key (the reader then reads one contiguous slice and keeps no list), else the blocks
+    /// the automaton can select, with holes under `merge_holes_under_bytes` merged as the reader
+    /// merges them. Reads nothing: the count comes from the dictionary's block index.
+    pub fn block_entry_count(
+        &self,
+        key_range: impl RangeBounds<[u8]>,
+        automaton: &impl Automaton,
+        merge_holes_under_bytes: usize,
+    ) -> usize {
+        if automaton.will_always_match(&automaton.start()) {
+            return 0;
+        }
+        self.get_block_iterator_for_range_and_automaton(
+            key_range,
+            automaton,
+            merge_holes_under_bytes,
+        )
+        .count()
+    }
+
     /// The number of blocks of the dictionary: the most block entries a walk over it can keep
     /// (FORK-39; each costs [`crate::BLOCK_ENTRY_BYTES`]).
     pub fn num_blocks(&self) -> usize {
@@ -1280,6 +1302,28 @@ mod block_list_tests {
     fn the_block_list_never_grows() {
         let more = (0..4u64).map(|i| Ok::<_, io::Error>((OwnedBytes::empty(), i)));
         assert!(collect_exact(3, more).is_err());
+    }
+
+    /// `block_entry_count` reports the blocks the reader selects for an automaton (holes merged
+    /// or not), and nothing for an automaton that matches every key.
+    #[test]
+    fn the_block_entry_count_is_the_selected_count() {
+        let dict = one_term_blocks(300);
+        let automaton = tantivy_fst::Regex::new("00001.|00002.").unwrap();
+        for merge in [0usize, 1 << 20] {
+            let selected = dict
+                .get_block_iterator_for_range_and_automaton(.., &automaton, merge)
+                .count();
+            assert!(selected >= 1);
+            assert_eq!(dict.block_entry_count(.., &automaton, merge), selected);
+        }
+        let unmerged = dict.block_entry_count(.., &automaton, 0);
+        assert!(
+            unmerged < dict.num_blocks(),
+            "{unmerged} of {}",
+            dict.num_blocks()
+        );
+        assert_eq!(dict.block_entry_count(.., &AlwaysMatch, 0), 0);
     }
 
     #[test]

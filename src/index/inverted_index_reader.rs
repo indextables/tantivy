@@ -556,6 +556,20 @@ impl InvertedIndexReader {
         Ok(!slices_downloaded.is_empty())
     }
 
+    /// The dictionary block entries [`Self::warm_postings_automaton`] keeps alive for
+    /// `automaton`, each allocated once at its count and never grown (FORK-39): the block list of
+    /// its downloading pass (holes merged) plus that of its enumerating pass (no merging), both
+    /// held until the walk ends. A caller charges the walk `count * BLOCK_ENTRY_BYTES` plus
+    /// [`POSTING_RANGE_CHANNEL_BYTES`] before it starts. Reads nothing beyond the dictionary's
+    /// block index, which opening this reader loaded.
+    #[cfg(feature = "quickwit")]
+    pub fn warm_postings_automaton_block_entries<A: Automaton>(&self, automaton: &A) -> usize
+    where A::State: Clone {
+        self.termdict
+            .block_entry_count(automaton, MERGE_HOLES_UNDER_BYTES)
+            + self.termdict.block_entry_count(automaton, 0)
+    }
+
     /// Warmup a block postings given a range of `Term`s.
     /// This method is for an advanced usage only.
     ///

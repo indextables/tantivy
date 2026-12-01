@@ -345,5 +345,9 @@ Make the merge dictionary-column length check (`> u32::MAX`, upstream #3169) a f
   the walking thread while the channel is full and fails once the receiver is gone; the
   dictionary reader allocates its block list once at the selected block count
   (`Dictionary::num_blocks`, `BLOCK_ENTRY_BYTES`, re-exported as
-  `tantivy::termdict::BLOCK_ENTRY_BYTES`). Tests: `descriptor_channel_tests`,
+  `tantivy::termdict::BLOCK_ENTRY_BYTES`). `Dictionary::block_entry_count` and
+  `InvertedIndexReader::warm_postings_automaton_block_entries` report, from the block index
+  alone, the entries a walk keeps (its downloading pass with holes merged plus its enumerating
+  pass), so an embedder charges `entries * BLOCK_ENTRY_BYTES + POSTING_RANGE_CHANNEL_BYTES`
+  before the walk reads anything. Tests: `descriptor_channel_tests`,
   `dictionary::block_list_tests`.

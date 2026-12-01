@@ -161,6 +161,18 @@ impl TermDictionary {
         self.0.search(automaton)
     }
 
+    /// The block entries a reader of the whole dictionary under `automaton` keeps (FORK-39), see
+    /// `sstable::Dictionary::block_entry_count`.
+    #[cfg(feature = "quickwit")]
+    pub(crate) fn block_entry_count(
+        &self,
+        automaton: &impl Automaton,
+        merge_holes_under_bytes: usize,
+    ) -> usize {
+        self.0
+            .block_entry_count(.., automaton, merge_holes_under_bytes)
+    }
+
     /// Returns the byte ranges and first term ordinals of blocks that may contain a matching
     /// term, in dictionary order.
     #[cfg(feature = "quickwit")]
