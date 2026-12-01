@@ -1,0 +1,177 @@
+# Port of the fork changes onto upstream main
+
+Working notes for the semantic port of FORK-2, FORK-4, FORK-17 and three small
+predecessor commits from `cleanroom/fork-17` (063a21de, base 129c40f8) onto upstream
+main c65588c2. This file is a resume aid; it is not meant to go upstream.
+
+**Nothing here has been compiled or run.** No cargo command was allowed while porting.
+Every place that may not compile, or whose behavior needs a run to confirm, is marked
+`// PORT-CHECK:` in the code and listed under "PORT-CHECK list".
+
+## Source revisions
+
+| Item | Fork commits | Scope |
+|---|---|---|
+| FORK-1 | 7da382b9 | NOT ported: upstream PR #3251 carries it |
+| FORK-2 | 5997266c, 99815278 | `ColumnarWriter::record_dictionary_column` |
+| FORK-4 | 90f9cb25, d9514a0f, ba2b6ac0 | public `ColumnarSerializer`, `ScratchBudget`, `DictionaryValues` |
+| FORK-17 | 262c99d1, b0eb1513, 00adb16c, e6d15fec, 063a21de | `sstable::BudgetedBlockStream`, `Writer::finish_block`, `ColumnarFooter`, `BaseDirectoryStream`, appending serializer |
+| predecessor | 3e2d4f49/cea09399 | `StoreReader::get_block_byte_range`, `get_all_block_byte_ranges` |
+| predecessor | dc3ac3fa/90ddfe99 | `pub mod iterable` in tantivy-columnar |
+| predecessor | 4b6d7d49/ffe408f4 | sstable streamer: no panic on a failed block read |
+
+## What upstream changed underneath (129c40f8..c65588c2)
+
+- `ColumnarWriter::serialize(num_docs, old_to_new_row_ids, wrt)`: a row remapping
+  argument was restored (index sorting). All callers pass `None` or a mapping.
+- Plain codec (#3179, #3266, #3298): `StrColumnCodec::{Dictionary, Plain}`; the column
+  key's last byte is `column_key_code(type, codec)` (plain sets `0x10`); a columnar with a
+  plain column gets footer version V3, otherwise V2 (`CURRENT_VERSION`). `DynamicColumn`
+  has `PlainBytes`/`PlainStr` under the `plain_codec` feature; `DynamicColumnHandle` has a
+  `codec` field. `format_version::footer()` is test-only; `footer_for_version` replaces it.
+- sstable: the index moved to `sstable/src/index/{mod,v2,v3}.rs`; `SSTableIndexBuilder`
+  is unchanged in behavior. The streamer was rewritten (automaton block pruning,
+  `KeyTracking`, `DeltaKeyComparator`). **The data-block byte format, the 20-byte footer
+  and `DeltaWriter::flush_block` are unchanged**, which is what the FORK-17 decoder and
+  the serializer's reservation bounds depend on.
+- zstd 0.13 -> 0.14 (zstd-safe 8, zstd-sys 2.2 / libzstd 1.6.0).
+- `BlockwiseLinearCodec::serialize` no longer copies its block buffer (the fork made the
+  same fix independently).
+
+## Invariants per item
+
+### FORK-2 `ColumnarWriter::record_dictionary_column`
+1. The bytes written equal those `record_str` / `record_bytes` produce for the same
+   rows (V2, dictionary codec), including pruning dictionary values no row refers to.
+2. No per-row hashing, comparing or copying; the writer keeps the caller's
+   `row_ordinals` and the dictionary only.
+3. `InvalidInput`, recording nothing: type not Str/Bytes, non-UTF-8 value in a Str
+   column, values not strictly increasing, `>= u32::MAX` values, ordinal out of range.
+4. `serialize` returns `InvalidInput` when `row_ordinals` is longer than the row count,
+   or when the same (name, type) is recorded twice by any method.
+5. Never emits the plain codec or V3 on its own.
+
+### FORK-4 public `ColumnarSerializer`
+1. Byte parity: for the same data, a column written by `write_u64_column`,
+   `write_u128_column`, `write_dictionary_column` or `write_existing_column` is
+   byte-identical to the one `ColumnarWriter::serialize` writes; so is the whole file.
+2. Never emits V3 or a plain key code. A plain-encoded input column is refused loudly.
+3. No row operations or expanded values are retained; only directory metadata survives
+   a column call.
+4. Every data-proportional allocation is reserved through `ScratchBudget::reserve`
+   before it is made, attributed with `enter`/`exit`, and released after its storage is
+   freed, on success and on every error path. `Reservation` releases in `Drop`.
+5. Rejected input errors (`InvalidInput`) allocate nothing.
+6. Columns arrive in strictly increasing `(name, type code)` order; one `num_rows` for
+   the whole file; a failed write poisons the serializer.
+7. `serialize_optional_index` is two-replay and materializes neither row ids nor block
+   metadata; its bytes are unchanged.
+8. `output_finished` is called exactly once per column (success or failure, in `Drop`)
+   and once for the directory + footer.
+
+### FORK-17 budgeted decoding and appending
+1. `BudgetedBlockStream` never reads the sstable index; reads blocks front to back.
+2. Every allocation sized by the input is reserved before it is made: decompression
+   buffer (zstd frame bound), ranges (count checked against bytes left), key (block
+   length; old + new while growing), zstd static DCtx (once, on the first compressed
+   block).
+3. Refusal allocates nothing; errors are allocation-free `io::ErrorKind` values.
+4. The whole reservation is released exactly once: at end, at failure, or in `Drop`.
+   Buffers are freed before the release.
+5. Never panics on hostile bytes. After an error every later `advance` errs.
+6. `BaseDirectoryStream` validates each entry (key ends `\0` + known key code, range
+   within the column data) before exposing it; charges under
+   `ScratchOwner::BaseDirectory`; its 128-byte handle reservation outlives the handle.
+7. Appending serializer: the base's column data is never read; base entries are merged
+   in key order as they come due, never collected; a duplicate (name, type) is refused;
+   the directory reservation covers one block per entry; offsets are checked against
+   `u64`; any failure poisons.
+8. `Writer::finish_block` ends the current block so a `RangeSSTable` range chain may
+   restart; a no-op on an empty block.
+
+## Decisions taken
+
+### Plain codec / V3
+- The immediate serializer only calls `start_serialize_column`, which is
+  `start_serialize_column_with_codec(.., Dictionary)`, so `has_plain_column` stays false
+  and the footer is V2. `start_serialize_column_with_codec` stays `pub(crate)`: the plain
+  codec is reachable only from `ColumnarWriter::serialize`.
+- `write_existing_column` given `DynamicColumn::PlainBytes` / `PlainStr` returns
+  `InvalidInput` ("plain-encoded column"). It does not transcode plain to dictionary.
+- `check_order` compares `(name, ColumnType::to_code())`, which equals the dictionary key
+  code, so ordering matches the writer's `(name, column_key_code)` order for every column
+  this serializer can write.
+- `ColumnarSerializer::try_new_appending` refuses a base whose footer is not
+  `CURRENT_VERSION` (V2), so a V3 base is refused with `InvalidData`.
+- `BaseDirectoryStream` (a reader) accepts V1/V2/V3. It parses the key code with
+  `parse_column_key_code`; a plain key code in a base whose version does not allow it
+  (`!Version::allows_plain_codec()`) is `InvalidData`, mirroring `ColumnarReader`. It
+  exposes `codec()` and passes the codec into the `DynamicColumnHandle`.
+  **API addition:** `BaseDirectoryStream::codec() -> StrColumnCodec`.
+- `record_dictionary_column` always writes the dictionary codec. A name already recorded
+  through `record_str` / `record_bytes` / `record_column_type` / `set_str_column_codec`
+  with the same type is refused at `serialize`, whichever codec that column has.
+
+### Row remapping (`old_to_new_row_ids`)
+- `ColumnarWriter::serialize` with `Some(mapping)` and at least one dictionary column
+  returns `InvalidInput`. Supporting it needs a per-row inverse permutation; left out to
+  keep the change minimal. `sort_order` does not see dictionary columns (returns an empty
+  order, as for an unknown field). Open question for upstream review.
+
+### Reservation mapping (FORK-17, and FORK-4's sstable bounds)
+- Decoder side: `BudgetedBlockStream` is self-contained and does not use the rewritten
+  index or streamer. The block format it parses is unchanged, so its four reserved
+  components (decompressed, key, ranges, context) map one to one. Ported as-is.
+- Writer side (`scratch::sstable_bound*`): the bounds cover `DeltaWriter` blocks,
+  `SSTableIndexBuilder::blocks` (one `BlockMeta` + key per block) and the FST builder
+  at `serialize`. All three are unchanged upstream, so the formulas carry over.
+- Reading an existing dictionary (`write_existing_column` on Str/Bytes): an
+  always-match full-range stream still reads the whole dictionary slice in one
+  `read_bytes` and decodes block by block through `DeltaReader`; the new streamer adds a
+  one-element `states` Vec of a zero-sized state and a key buffer bounded by the longest
+  key. The reservation (`2048 + 2 * encoded`, plus `sstable_bound(decoded, 0, terms)`)
+  still covers it.
+- zstd: `ZSTD_estimateDCtxSize`, `ZSTD_initStaticDCtx`, `ZSTD_estimateCCtxSize`,
+  `ZSTD_decompressBound` exist in zstd-sys 2.2 with `experimental` (already enabled).
+  libzstd went 1.5.7 -> 1.6.0: the context-size test must be re-run.
+
+## API surface the cleanroom uses
+
+Kept: `ColumnarSerializer::{try_new, try_new_appending, write_u64_column,
+write_u128_column, write_dictionary_column, write_existing_column, finalize,
+NULL_ORDINAL}`, `DictionaryValues`, `ScratchBudget`, `ScratchOwner`,
+`ColumnarWriter::{record_dictionary_column, NULL_ORDINAL}`, `BaseDirectoryStream`,
+`ColumnarFooter`, `column_index::{SerializableColumnIndex, SerializableOptionalIndex,
+SerializableMultivalueIndex}`, `iterable::Iterable`, `sstable::{BudgetedBlockStream,
+DecodeBudget, zstd_compression_context_num_bytes}`, `sstable::Writer::{finish_block,
+new_unbuffered}`, `Dictionary::uncompressed_block_bytes_upper_bound`,
+`StoreReader::{get_block_byte_range, get_all_block_byte_ranges}`.
+
+Changed for the cleanroom (all from upstream, none from the port):
+- `ColumnarWriter::serialize(num_docs, None, &mut wrt)`: new second argument.
+- `DynamicColumn` has two more variants under `plain_codec` (default feature of
+  `tantivy`): exhaustive matches in the cleanroom need arms.
+- `ColumnBlockAccessor` moved out of `tantivy-columnar` (upstream #3112).
+
+Added by the port: `BaseDirectoryStream::codec()`.
+
+## Status
+
+See the bottom section "Progress log"; it is updated with every commit.
+
+## PORT-CHECK list
+
+(filled in as the port proceeds)
+
+## Progress log
+
+- [x] notes written
+- [ ] FORK-2
+- [ ] FORK-4 (source)
+- [ ] FORK-4 (tests)
+- [ ] FORK-17 sstable
+- [ ] FORK-17 columnar
+- [ ] FORK-17 tests
+- [ ] predecessor: `pub mod iterable`
+- [ ] predecessor: store block byte ranges
+- [ ] predecessor: streamer panic fix
