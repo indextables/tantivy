@@ -302,3 +302,6 @@ All items are ported as code; nothing is compiled. Next steps, in order:
   through the stock `BlockReader` (zstd `Decompressor::new()` allocates its context
   outside the Rust allocator). The reservation covers it only through the compression
   context allowance in `sstable_bound`; unchanged from the fork, worth a reviewer's eye.
+
+## FORK-1 (added by the coordinator)
+FORK-1 is carried as a cherry-pick of upstream PR quickwit-oss/tantivy#3251 (df3c80e4, `-x`), because #3251 is still open and the P1 exit criterion requires the debug `seek_danger` regression to pass on the chosen head. Drop this commit when #3251 merges and the pin moves past it.
