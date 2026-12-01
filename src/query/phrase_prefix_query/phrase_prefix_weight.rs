@@ -144,6 +144,7 @@ impl Weight for PhrasePrefixWeight {
 
 #[cfg(test)]
 mod tests {
+    use crate::collector::DocSetCollector;
     use crate::docset::TERMINATED;
     use crate::index::Index;
     use crate::query::{EnableScoring, PhrasePrefixQuery, Query};
@@ -243,6 +244,42 @@ mod tests {
         assert_eq!(phrase_scorer.advance(), 2);
         assert_eq!(phrase_scorer.doc(), 2);
         assert_eq!(phrase_scorer.advance(), TERMINATED);
+        Ok(())
+    }
+
+    fn matching_docs(index: &Index, query: &dyn Query) -> crate::Result<Vec<u32>> {
+        let searcher = index.reader()?.searcher();
+        let mut docs: Vec<u32> = searcher
+            .search(query, &DocSetCollector)?
+            .into_iter()
+            .map(|doc_address| doc_address.doc_id)
+            .collect();
+        docs.sort_unstable();
+        Ok(docs)
+    }
+
+    #[test]
+    pub fn test_phrase_prefix_gap_before_last_term() -> crate::Result<()> {
+        let index = create_index(&["aa bb cc dd", "aa bb dd", "aa bb cc ee"])?;
+        let text_field = index.schema().get_field("text").unwrap();
+        let term = |text: &str| Term::from_field_text(text_field, text);
+        // Two leading terms, a gap of one position, then the prefix (positions 0, 1, 3).
+        let gapped = PhrasePrefixQuery::new_with_offset(vec![
+            (0, term("aa")),
+            (1, term("bb")),
+            (3, term("d")),
+        ]);
+        assert_eq!(matching_docs(&index, &gapped)?, vec![0]);
+        // One leading term and a gap (positions 0, 2).
+        let gapped_single = PhrasePrefixQuery::new_with_offset(vec![(0, term("aa")), (2, term("d"))]);
+        assert_eq!(matching_docs(&index, &gapped_single)?, vec![1]);
+        // Leading terms that do not start at offset 0 (positions 1, 2, 4).
+        let shifted = PhrasePrefixQuery::new_with_offset(vec![
+            (1, term("aa")),
+            (2, term("bb")),
+            (4, term("d")),
+        ]);
+        assert_eq!(matching_docs(&index, &shifted)?, vec![0]);
         Ok(())
     }
 

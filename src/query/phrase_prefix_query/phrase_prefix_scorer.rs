@@ -113,13 +113,14 @@ impl<TPostings: Postings> PhrasePrefixScorer<TPostings> {
         suffixes: Vec<TPostings>,
         suffix_pos: usize,
     ) -> PhrasePrefixScorer<TPostings> {
-        // correct indices so we can merge with our suffix term the PhraseScorer doesn't know about
-        let max_offset = term_postings
+        // The leading terms' positions and the suffix's positions are both shifted so that a
+        // match of the whole phrase lands on `max_offset`, whatever the gaps between offsets.
+        let max_leading_offset = term_postings
             .iter()
             .map(|(pos, _)| *pos)
-            .chain(std::iter::once(suffix_pos))
             .max()
-            .unwrap();
+            .expect("PhrasePrefixScorer must have at least two terms");
+        let max_offset = max_leading_offset.max(suffix_pos);
 
         let phrase_scorer = if term_postings.len() > 1 {
             PhraseKind::MultiPrefix(PhraseScorer::new_with_offset(
@@ -127,13 +128,13 @@ impl<TPostings: Postings> PhrasePrefixScorer<TPostings> {
                 similarity_weight_opt,
                 fieldnorm_reader,
                 0,
-                1,
+                max_offset - max_leading_offset,
             ))
         } else {
             let (pos, postings) = term_postings
                 .pop()
                 .expect("PhrasePrefixScorer must have at least two terms");
-            let offset = suffix_pos - pos;
+            let offset = max_offset - pos;
             PhraseKind::SinglePrefix {
                 position_offset: offset as u32,
                 postings,
