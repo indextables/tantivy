@@ -32,7 +32,8 @@ impl ColumnarFooter {
         let bytes: &[u8; Self::NUM_BYTES] = bytes.try_into().map_err(|_| invalid())?;
         let directory_num_bytes = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
         let num_rows = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let format_version = format_version::parse_footer(bytes[12..].try_into().unwrap())?;
+        let format_version = format_version::parse_footer(bytes[12..].try_into().unwrap())
+            .map_err(|_| invalid())?;
         Ok(ColumnarFooter {
             directory_num_bytes,
             num_rows,

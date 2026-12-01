@@ -339,7 +339,7 @@ impl<W: io::Write> ColumnarSerializer<W> {
         let mut reservation = Reservation::new(self.scratch.clone(), ScratchOwner::Column);
         // The codec estimators hold at most 512 values, and blockwise encoding retains one
         // small descriptor per block. Iterator boxes are included in the fixed metadata.
-        let bound = checked_bound(1024 + count.min(512) * 32, count.div_ceil(512), 128)?;
+        let bound = checked_bound(4096 + count.min(512) * 32, count.div_ceil(512), 128)?;
         reservation.grow(bound)?;
         Ok(reservation)
     }

@@ -9,6 +9,19 @@ use crate::column_index::SerializableColumnIndex;
 use crate::iterable::Iterable;
 use crate::{BytesColumn, MergeRowOrder, ShuffleMergeOrder};
 
+/// The length of a merged dictionary as the `u32` the column records after it.
+///
+/// A dictionary longer than `u32::MAX` bytes cannot be recorded: it is refused rather than
+/// narrowed, since a narrowed length makes the column unreadable.
+fn dictionary_num_bytes_u32(written_bytes: u64) -> io::Result<u32> {
+    u32::try_from(written_bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "merged dictionary size exceeds u32::MAX bytes",
+        )
+    })
+}
+
 // Serialize [Dictionary, Column, dictionary num bytes U32::LE]
 // Column: [Column Index, Column Values, column index num bytes U32::LE]
 pub fn merge_bytes_or_str_column(
@@ -21,13 +34,7 @@ pub fn merge_bytes_or_str_column(
     let mut output = CountingWriter::wrap(output);
     // TODO !!! Remove useless terms.
     let term_ord_mapping = serialize_merged_dict(bytes_columns, merge_row_order, &mut output)?;
-    if output.written_bytes() > u64::from(u32::MAX) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "merged dictionary size exceeds u32::MAX bytes",
-        ));
-    }
-    let dictionary_num_bytes = output.written_bytes() as u32;
+    let dictionary_num_bytes = dictionary_num_bytes_u32(output.written_bytes())?;
     let output = output.finish();
     let remapped_term_ordinals_values = RemappedTermOrdinalsValues {
         bytes_columns,
@@ -244,5 +251,26 @@ impl TermOrdinalMapping {
 
     fn into_per_segment_new_term_ordinals(self) -> Vec<Vec<TermOrdinal>> {
         self.per_segment_new_term_ordinals
+    }
+}
+
+#[cfg(test)]
+mod dictionary_length_tests {
+    use super::dictionary_num_bytes_u32;
+
+    #[test]
+    fn a_dictionary_of_u32_max_bytes_is_recorded() {
+        assert_eq!(
+            dictionary_num_bytes_u32(u64::from(u32::MAX)).unwrap(),
+            u32::MAX
+        );
+        assert_eq!(dictionary_num_bytes_u32(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_dictionary_longer_than_u32_max_bytes_is_refused() {
+        let err = dictionary_num_bytes_u32(u64::from(u32::MAX) + 1).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(dictionary_num_bytes_u32(u64::MAX).is_err());
     }
 }
