@@ -185,6 +185,13 @@ impl Bm25Weight {
         self.score(255u8, 2_013_265_944)
     }
 
+    /// The per-`fieldnorm_id` denominator term used by [`Self::tf_factor`]:
+    /// `tf_factor(id, tf) == tf / (tf + tf_norm_cache()[id])`.
+    #[inline]
+    pub(crate) fn tf_norm_cache(&self) -> &[Score; 256] {
+        &self.cache
+    }
+
     #[inline]
     pub(crate) fn tf_factor(&self, fieldnorm_id: u8, term_freq: u32) -> Score {
         let term_freq = term_freq as Score;

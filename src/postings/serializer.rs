@@ -1,9 +1,8 @@
-use std::cmp::Ordering;
 use std::io::{self, Write};
 
 use common::{BinarySerializable, CountingWriter, VInt};
 
-use super::TermInfo;
+use super::{block_max, TermInfo};
 use crate::directory::{CompositeWrite, WritePtr};
 use crate::fieldnorm::FieldNormReader;
 use crate::index::Segment;
@@ -319,6 +318,9 @@ pub struct PostingsSerializer {
     avg_fieldnorm: Score, /* Average number of term in the field for that segment.
                            * this value is used to compute the block wand information. */
     term_has_freq: bool,
+    /// Tests only: compute block-max metadata with the reference fold.
+    #[cfg(test)]
+    use_reference_block_max: bool,
 }
 
 impl PostingsSerializer {
@@ -344,6 +346,8 @@ impl PostingsSerializer {
             bm25_weight: None,
             avg_fieldnorm,
             term_has_freq: false,
+            #[cfg(test)]
+            use_reference_block_max: false,
         }
     }
 
@@ -403,24 +407,21 @@ impl PostingsSerializer {
             let mut blockwand_params = (0u8, 0u32);
             if let Some(bm25_weight) = self.bm25_weight.as_ref() {
                 if let Some(fieldnorm_reader) = self.fieldnorm_reader.as_ref() {
-                    let docs = self.block.doc_ids().iter().cloned();
-                    let term_freqs = self.block.term_freqs().iter().cloned();
-                    let fieldnorms = docs.map(|doc| fieldnorm_reader.fieldnorm_id(doc));
-                    blockwand_params = fieldnorms
-                        .zip(term_freqs)
-                        .max_by(
-                            |(left_fieldnorm_id, left_term_freq),
-                             (right_fieldnorm_id, right_term_freq)| {
-                                let left_score =
-                                    bm25_weight.tf_factor(*left_fieldnorm_id, *left_term_freq);
-                                let right_score =
-                                    bm25_weight.tf_factor(*right_fieldnorm_id, *right_term_freq);
-                                left_score
-                                    .partial_cmp(&right_score)
-                                    .unwrap_or(Ordering::Equal)
-                            },
-                        )
-                        .unwrap();
+                    #[cfg(test)]
+                    let block_max_fn = if self.use_reference_block_max {
+                        block_max::block_wand_max_reference
+                    } else {
+                        block_max::block_wand_max
+                    };
+                    #[cfg(not(test))]
+                    let block_max_fn = block_max::block_wand_max;
+                    blockwand_params = block_max_fn(
+                        self.block.doc_ids(),
+                        self.block.term_freqs(),
+                        fieldnorm_reader,
+                        bm25_weight,
+                    )
+                    .expect("a full block is not empty");
                 }
             }
             let (fieldnorm_id, term_freq) = blockwand_params;
@@ -482,5 +483,92 @@ impl PostingsSerializer {
     fn clear(&mut self) {
         self.block.clear();
         self.last_doc_id_encoded = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::PostingsSerializer;
+    use crate::fieldnorm::FieldNormReader;
+    use crate::schema::IndexRecordOption;
+    use crate::Score;
+
+    fn serialize_term(
+        fieldnorm_ids: &[u8],
+        docs_and_tfs: &[(u32, u32)],
+        avg_fieldnorm: Score,
+        mode: IndexRecordOption,
+        use_reference_block_max: bool,
+    ) -> Vec<u8> {
+        let reader = FieldNormReader::for_test_from_ids(fieldnorm_ids.to_vec());
+        let mut serializer = PostingsSerializer::new(avg_fieldnorm, mode, Some(reader));
+        serializer.use_reference_block_max = use_reference_block_max;
+        serializer.new_term(docs_and_tfs.len() as u32, true);
+        for &(doc, tf) in docs_and_tfs {
+            serializer.write_doc(doc, tf);
+        }
+        let mut output = Vec::new();
+        serializer
+            .close_term(docs_and_tfs.len() as u32, &mut output)
+            .unwrap();
+        output
+    }
+
+    fn term_strategy() -> impl Strategy<Value = (Vec<u8>, Vec<(u32, u32)>)> {
+        (1usize..=1_000).prop_flat_map(|num_docs| {
+            let fieldnorm_ids = proptest::collection::vec(
+                prop_oneof![0u8..=3, any::<u8>()],
+                num_docs,
+            );
+            let docs = proptest::collection::btree_set(0..num_docs as u32, 0..=num_docs);
+            (fieldnorm_ids, docs).prop_flat_map(|(fieldnorm_ids, docs)| {
+                let docs: Vec<u32> = docs.into_iter().collect();
+                let tfs = proptest::collection::vec(
+                    prop_oneof![
+                        4 => 1u32..=4,
+                        1 => any::<u32>(),
+                        1 => proptest::sample::select(&[1u32, 1 << 24, (1 << 24) + 1, 1 << 31, u32::MAX][..]),
+                    ],
+                    docs.len(),
+                );
+                (Just(fieldnorm_ids), Just(docs), tfs).prop_map(|(fieldnorm_ids, docs, tfs)| {
+                    (fieldnorm_ids, docs.into_iter().zip(tfs).collect())
+                })
+            })
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(500))]
+
+        /// The serialized postings (doc ids, term frequencies and skip data,
+        /// block-max included) are byte-identical to the ones the reference
+        /// block-max fold produces.
+        #[test]
+        fn proptest_postings_bytes_match_reference_block_max(
+            (fieldnorm_ids, docs_and_tfs) in term_strategy(),
+            avg_fieldnorm in prop_oneof![
+                4 => 0.5f32..500.0,
+                1 => proptest::sample::select(&[0.0f32, 1e-40, f32::MAX, f32::INFINITY][..]),
+            ],
+            mode in proptest::sample::select(&[
+                IndexRecordOption::WithFreqs,
+                IndexRecordOption::WithFreqsAndPositions,
+            ][..]),
+        ) {
+            let mut docs_and_tfs = docs_and_tfs;
+            if mode.has_positions() {
+                // With positions, `write_block` sums the block's term frequencies in a
+                // `u32` (pre-existing, unrelated to block-max): keep the sum in range.
+                for (_, tf) in &mut docs_and_tfs {
+                    *tf = (*tf).min(1 << 24);
+                }
+            }
+            let expected = serialize_term(&fieldnorm_ids, &docs_and_tfs, avg_fieldnorm, mode, true);
+            let actual = serialize_term(&fieldnorm_ids, &docs_and_tfs, avg_fieldnorm, mode, false);
+            prop_assert_eq!(actual, expected);
+        }
     }
 }

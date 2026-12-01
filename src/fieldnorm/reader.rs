@@ -135,6 +135,31 @@ impl FieldNormReader {
         }
     }
 
+    /// Writes `self.fieldnorm_id(doc)` for every `doc` of `doc_ids` into the
+    /// slot of `fieldnorm_ids` at the same position.
+    ///
+    /// Same results (and the same out-of-range panics) as calling
+    /// [`Self::fieldnorm_id`] once per document, with the reader variant matched
+    /// once per call instead of once per document.
+    ///
+    /// # Panics
+    ///
+    /// If the two slices have different lengths, or (array-backed reader only)
+    /// a doc id is out of range.
+    #[inline]
+    pub(crate) fn fieldnorm_ids(&self, doc_ids: &[DocId], fieldnorm_ids: &mut [u8]) {
+        assert_eq!(doc_ids.len(), fieldnorm_ids.len());
+        match &self.0 {
+            ReaderImplEnum::FromData(data) => {
+                let data = data.as_slice();
+                for (fieldnorm_id, &doc_id) in fieldnorm_ids.iter_mut().zip(doc_ids) {
+                    *fieldnorm_id = data[doc_id as usize];
+                }
+            }
+            ReaderImplEnum::Const { fieldnorm_id, .. } => fieldnorm_ids.fill(*fieldnorm_id),
+        }
+    }
+
     /// Converts a `fieldnorm_id` into a fieldnorm.
     #[inline]
     pub fn id_to_fieldnorm(id: u8) -> u32 {
@@ -146,6 +171,12 @@ impl FieldNormReader {
     #[inline]
     pub fn fieldnorm_to_id(fieldnorm: u32) -> u8 {
         fieldnorm_to_id(fieldnorm)
+    }
+
+    /// A reader backed by the given `fieldnorm_id`s (one per document).
+    #[cfg(test)]
+    pub(crate) fn for_test_from_ids(fieldnorm_ids: Vec<u8>) -> FieldNormReader {
+        FieldNormReader::new(OwnedBytes::new(fieldnorm_ids))
     }
 
     #[cfg(test)]

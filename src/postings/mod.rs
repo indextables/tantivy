@@ -1,5 +1,6 @@
 //! Postings module (also called inverted index)
 
+mod block_max;
 mod block_search;
 
 pub(crate) use self::block_search::search_block;
