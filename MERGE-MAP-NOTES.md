@@ -152,6 +152,10 @@ this goes up without SIMD item 2.
 
 ## Open questions
 
+Status 2026-12-01: the owner approved every recommended option below (keep the test-only
+switch on the fork and drop it upstream; keep `merge_output_digest` on the fork only; map
+shrinking is a separate item; sorted merges need no action; re-bench on the workstation).
+
 1. Test-only switch. `with_map_per_field` is a `cfg(test)` thread-local, like the block
    remap's `FORCE_PER_DOC_REMAP`. Recommended: keep it for the fork, and for upstream
    drop both switches and keep only the cross-revision digest evidence (the change is a
