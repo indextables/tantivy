@@ -109,7 +109,20 @@ Suites (this environment: 4 vCPU Intel Xeon @ 2.1 GHz with AVX2/AVX-512, Linux x
 Observed, unrelated, not changed: with positions, `write_block` sums a block's term frequencies
 into a `u32` (`sum_freq`), which overflows (debug panic) when a block's tfs sum past `u32::MAX`.
 Unreachable in practice (positions bound tf); the serializer proptest clamps tfs to 2^24 in that
-mode. Worth a separate upstream issue.
+mode. The coordinator is opening an indextables issue; filing upstream is the owner's call.
+
+Repro (base and branch alike; run in a debug build, e.g. as a test in `src/postings/serializer.rs`):
+
+```rust
+let reader = FieldNormReader::for_test_from_ids(vec![10u8; 128]);
+let mut s = PostingsSerializer::new(10.0, IndexRecordOption::WithFreqsAndPositions, Some(reader));
+s.new_term(128, true);
+for doc in 0..128u32 {
+    s.write_doc(doc, 1 << 25); // 128 * 2^25 = 2^32 > u32::MAX
+}
+// panics in write_block: "attempt to add with overflow" (the `.sum()` of term_freqs);
+// a release build wraps silently and writes a wrong total_term_freq into the skip data.
+```
 
 ## Bench numbers (indicative only)
 
@@ -184,13 +197,29 @@ gap in the full-bench binary is most likely code-layout or build sensitivity of 
 the block-max computation. It needs the workstation A/B to settle (ideally with `perf stat`
 instruction counts, not available here).
 
-## Draft fork-contributions row (for the indextables repo)
+## Fork-contributions rows (for the indextables repo)
+
+The bench-build fix is listed on its own: upstream may want it as a separate trivial PR.
 
 | ID | Upstreamable | Summary |
 |---|---|---|
-| FORK-n | yes | Postings serializer: block-max (block-WAND) metadata computed with one `tf_factor` per doc and a lane-wise max/last-position (AVX2 with runtime detection, portable 8-lane fallback; NaN falls back to the original fold). Byte-identical skip data, proven by proptests against the original fold. Plus a one-line fix of the `unstable` bench build (`rand::distr`). Branch `cleanroom/simd-4-block-max`. |
+| FORK-44 | yes | Postings serializer: block-max (block-WAND) metadata computed with one `tf_factor` per doc and a lane-wise max/last-position (AVX2 with runtime detection, portable 8-lane fallback; NaN falls back to the original fold). Byte-identical skip data, proven by proptests against the original fold. Commits `4c5bfb9` (change, tests, micro bench) and `09b99bb` (write-path bench, notes). Branch `cleanroom/simd-4-block-max`. |
+| FORK-44 (separate commit) | yes | `bfe9c17`: fix the `unstable` bench build after rand 0.9 (`rand::distributions` -> `rand::distr`, one line in `src/termdict/fst_termdict/merger.rs`). Candidate for its own trivial upstream PR. |
 
-## Open questions
+## Coordinator decisions (2026-12-01, on `09b99bb8`)
+
+1. **Accepted as is**, pending the workstation A/B. The coordinator queued `merge_segments` (the
+   16 x 100k unsorted scenario interleaved, plus the full run) and the serializer bench
+   (`postings::serializer::bench`), with `perf stat`.
+2. **aarch64:** keep the portable kernel. NEON only as a follow-up, and only if a real ARM run
+   shows the portable path matters.
+3. **MSRV:** keep `rust-version = "1.91"`, unchanged.
+4. **`sum_freq` overflow:** nothing goes upstream without the owner's approval. The coordinator
+   opens an indextables issue; repro above under test evidence.
+5. **`#[cfg(test)]` seam** on `PostingsSerializer`: fine.
+6. **FORK-44**, with the `rand::distr` bench fix listed as its own commit (table above).
+
+## Open questions (as raised before the decisions; see above for how each was settled)
 
 1. **End-to-end effect.** The block-max step is ~2.1x faster, and serializing a frequent term is
    ~23% faster, but merges and indexing are dominated by other work; the end-to-end gain here is
