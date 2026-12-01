@@ -1391,11 +1391,16 @@ mod merged_doc_id_map_tests {
             match segment_spec.filter {
                 Filter::None => custom_alive.push(None),
                 Filter::Delete(modulo) => {
+                    let mut num_deleted = 0;
                     for doc_id in (first_id..next_id).filter(|doc_id| doc_id % modulo == 0) {
                         writer.delete_term(Term::from_field_u64(id, doc_id));
+                        num_deleted += 1;
                     }
                     writer.commit().unwrap();
-                    custom_alive.push(None);
+                    // The index drops a segment whose docs were all deleted.
+                    if num_deleted < next_id - first_id {
+                        custom_alive.push(None);
+                    }
                 }
                 Filter::Custom(modulo) => {
                     let deleted: Vec<DocId> =
@@ -1404,8 +1409,7 @@ mod merged_doc_id_map_tests {
                 }
             }
         }
-        // Segments in commit order, so the custom alive sets line up. A segment whose docs
-        // were all deleted by the writer is dropped by the index; drop its slot too.
+        // Segments in commit order, so the custom alive sets line up.
         let mut segments = index.searchable_segments().unwrap();
         segments.sort_by_key(|segment| {
             let reader = crate::SegmentReader::open(segment).unwrap();
@@ -1414,13 +1418,7 @@ mod merged_doc_id_map_tests {
             use crate::schema::Value;
             doc.get_first(id).unwrap().as_u64().unwrap()
         });
-        let alive_specs: Vec<_> = segments_spec
-            .iter()
-            .filter(|spec| !spec.docs.is_empty())
-            .zip(custom_alive)
-            .filter(|(spec, _)| !matches!(spec.filter, Filter::Delete(1)))
-            .map(|(_, alive)| alive)
-            .collect();
+        let alive_specs = custom_alive;
         assert_eq!(segments.len(), alive_specs.len());
 
         let merge = || {
