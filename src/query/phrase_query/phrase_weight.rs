@@ -5,7 +5,7 @@ use crate::index::SegmentReader;
 use crate::postings::SegmentPostings;
 use crate::query::bm25::Bm25Weight;
 use crate::query::explanation::does_not_match;
-use crate::query::{EmptyScorer, Explanation, Scorer, Weight};
+use crate::query::{EmptyScorer, Explanation, PositionBudget, Scorer, Weight};
 use crate::schema::{IndexRecordOption, Term};
 use crate::{DocId, DocSet, Score, TERMINATED};
 
@@ -13,6 +13,7 @@ pub struct PhraseWeight {
     phrase_terms: Vec<(usize, Term)>,
     similarity_weight_opt: Option<Bm25Weight>,
     slop: u32,
+    position_budget: Option<PositionBudget>,
 }
 
 impl PhraseWeight {
@@ -27,7 +28,13 @@ impl PhraseWeight {
             phrase_terms,
             similarity_weight_opt,
             slop,
+            position_budget: None,
         }
+    }
+
+    /// Makes the scorers of this weight charge `position_budget` (see [`PositionBudget`]).
+    pub(crate) fn set_position_budget(&mut self, position_budget: PositionBudget) {
+        self.position_budget = Some(position_budget);
     }
 
     fn fieldnorm_reader(&self, reader: &SegmentReader) -> crate::Result<FieldNormReader> {
@@ -84,6 +91,7 @@ impl PhraseWeight {
             self.slop,
             0,
             target,
+            self.position_budget.clone(),
         )))
     }
 
@@ -139,8 +147,13 @@ impl Weight for PhraseWeight {
 #[cfg(test)]
 mod tests {
     use super::super::tests::create_index;
+    use crate::collector::Count;
     use crate::docset::{SeekDangerResult, TERMINATED};
-    use crate::query::{EnableScoring, PhraseQuery, Weight};
+    use crate::query::position_budget::tests::TestCharger;
+    use crate::query::{
+        BooleanQuery, EnableScoring, Occur, PhraseQuery, PositionBudget, Query, TermQuery, Weight,
+    };
+    use crate::schema::IndexRecordOption;
     use crate::{DocSet, Term};
 
     #[test]
@@ -164,6 +177,128 @@ mod tests {
         assert_eq!(phrase_scorer.doc(), 2);
         assert_eq!(phrase_scorer.phrase_count(), 1);
         assert_eq!(phrase_scorer.advance(), TERMINATED);
+        Ok(())
+    }
+
+    fn drain(scorer: &mut dyn crate::query::Scorer) -> Vec<u32> {
+        let mut docs = Vec::new();
+        let mut doc = scorer.doc();
+        while doc != TERMINATED {
+            docs.push(doc);
+            doc = scorer.advance();
+        }
+        docs
+    }
+
+    fn many_positions_index() -> crate::Result<crate::Index> {
+        create_index(&[
+            "a b".to_string(),
+            "a b ".repeat(150),
+            "a x b c ".repeat(150),
+            "c d".to_string(),
+        ])
+    }
+
+    #[test]
+    fn test_phrase_position_budget_charges_growth_and_releases_on_drop() -> crate::Result<()> {
+        let index = many_positions_index()?;
+        let text_field = index.schema().get_field("text").unwrap();
+        let searcher = index.reader()?.searcher();
+        let reader = searcher.segment_reader(0);
+        for (terms, slop, expected) in [
+            (vec!["a", "b"], 0, vec![0, 1]),
+            (vec!["a", "b", "c"], 2, vec![2]),
+        ] {
+            let terms: Vec<(usize, Term)> = terms
+                .iter()
+                .enumerate()
+                .map(|(offset, text)| (offset, Term::from_field_text(text_field, text)))
+                .collect();
+            for scoring in [false, true] {
+                let enable_scoring = if scoring {
+                    EnableScoring::enabled_from_searcher(&searcher)
+                } else {
+                    EnableScoring::disabled_from_searcher(&searcher)
+                };
+                let unbudgeted = PhraseQuery::new_with_offset_and_slop(terms.clone(), slop)
+                    .weight(enable_scoring)?;
+                assert_eq!(drain(unbudgeted.scorer(reader, 1.0)?.as_mut()), expected);
+
+                let charger = TestCharger::with_limit(u64::MAX);
+                let budget = PositionBudget::new(charger.clone());
+                let mut query = PhraseQuery::new_with_offset_and_slop(terms.clone(), slop);
+                query.set_position_budget(budget.clone());
+                let weight = query.weight(enable_scoring)?;
+                let mut scorer = weight.scorer(reader, 1.0)?;
+                assert_eq!(drain(scorer.as_mut()), expected);
+                // 150 positions per term outgrow the buffers' initial capacity of 100.
+                assert!(charger.charged() >= 2 * 100 * 4, "{}", charger.charged());
+                assert_eq!(charger.released(), 0);
+                drop(scorer);
+                assert_eq!(charger.released(), charger.charged());
+                assert!(!budget.is_refused());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_phrase_position_budget_refusal_latches_and_terminates() -> crate::Result<()> {
+        let index = many_positions_index()?;
+        let text_field = index.schema().get_field("text").unwrap();
+        let searcher = index.reader()?.searcher();
+        let reader = searcher.segment_reader(0);
+        let new_query = |first: &str, second: &str| {
+            let charger = TestCharger::with_limit(0);
+            let budget = PositionBudget::new(charger);
+            let mut query = PhraseQuery::new(vec![
+                Term::from_field_text(text_field, first),
+                Term::from_field_text(text_field, second),
+            ]);
+            query.set_position_budget(budget.clone());
+            (query, budget)
+        };
+
+        // Refused inside `Weight::scorer` (doc 0 holds no "b a", doc 1 needs more memory): the
+        // refused scorer comes back, latched.
+        let (query, budget) = new_query("b", "a");
+        let weight = query.weight(EnableScoring::disabled_from_searcher(&searcher))?;
+        let mut scorer = weight.scorer(reader, 1.0)?;
+        assert!(budget.is_refused());
+        assert_eq!(scorer.doc(), TERMINATED);
+        assert_eq!(scorer.advance(), TERMINATED);
+        assert_eq!(scorer.seek(2), TERMINATED);
+        assert_eq!(
+            scorer.seek_danger(2),
+            SeekDangerResult::SeekLowerBound(TERMINATED)
+        );
+
+        // Refused at a later document: the scorer stops there, and a seek past it finds nothing.
+        let (query, budget) = new_query("a", "b");
+        let weight = query.weight(EnableScoring::disabled_from_searcher(&searcher))?;
+        let mut scorer = weight.scorer(reader, 1.0)?;
+        assert_eq!(scorer.doc(), 0);
+        assert!(!budget.is_refused());
+        assert_eq!(scorer.advance(), TERMINATED);
+        assert!(budget.is_refused());
+        assert_eq!(scorer.seek(3), TERMINATED);
+
+        // A refusal in a clause the caller does not hold is read from the handle.
+        let (query, budget) = new_query("a", "b");
+        let boolean = BooleanQuery::new(vec![
+            (Occur::Should, Box::new(query) as Box<dyn Query>),
+            (
+                Occur::Should,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(text_field, "d"),
+                    IndexRecordOption::Basic,
+                )),
+            ),
+        ]);
+        let count = searcher.search(&boolean, &Count)?;
+        // Doc 0 by the phrase, doc 3 by the term; doc 1 was refused.
+        assert_eq!(count, 2);
+        assert!(budget.is_refused());
         Ok(())
     }
 

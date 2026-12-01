@@ -1,6 +1,6 @@
 use super::PhraseWeight;
 use crate::query::bm25::Bm25Weight;
-use crate::query::{EnableScoring, Query, Weight};
+use crate::query::{EnableScoring, PositionBudget, Query, Weight};
 use crate::schema::{Field, IndexRecordOption, Term};
 
 /// `PhraseQuery` matches a specific sequence of words.
@@ -19,11 +19,12 @@ use crate::schema::{Field, IndexRecordOption, Term};
 ///
 /// Using a `PhraseQuery` on a field requires positions
 /// to be indexed for this field.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PhraseQuery {
     field: Field,
     phrase_terms: Vec<(usize, Term)>,
     slop: u32,
+    position_budget: Option<PositionBudget>,
 }
 
 impl PhraseQuery {
@@ -60,6 +61,7 @@ impl PhraseQuery {
             field,
             phrase_terms: terms,
             slop,
+            position_budget: None,
         }
     }
 
@@ -79,6 +81,14 @@ impl PhraseQuery {
     /// By default the slop is 0 meaning query terms need to be adjacent.
     pub fn set_slop(&mut self, value: u32) {
         self.slop = value;
+    }
+
+    /// Makes every scorer of this query charge `budget` before each growth, past its initial
+    /// capacity, of a buffer of decoded positions, and latch a refusal on it.
+    ///
+    /// See [`PositionBudget`]. Without a budget, the scorers behave as they always have.
+    pub fn set_position_budget(&mut self, budget: PositionBudget) {
+        self.position_budget = Some(budget);
     }
 
     /// The [`Field`] this `PhraseQuery` is targeting.
@@ -128,7 +138,25 @@ impl PhraseQuery {
         if self.slop > 0 {
             weight.slop(self.slop);
         }
+        if let Some(position_budget) = &self.position_budget {
+            weight.set_position_budget(position_budget.clone());
+        }
         Ok(weight)
+    }
+}
+
+// Formats as the derived implementation did, listing the budget only when set.
+impl std::fmt::Debug for PhraseQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("PhraseQuery");
+        debug
+            .field("field", &self.field)
+            .field("phrase_terms", &self.phrase_terms)
+            .field("slop", &self.slop);
+        if let Some(position_budget) = &self.position_budget {
+            debug.field("position_budget", position_budget);
+        }
+        debug.finish()
     }
 }
 

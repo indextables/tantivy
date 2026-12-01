@@ -4,7 +4,8 @@ use crate::docset::{DocSet, SeekDangerResult, TERMINATED};
 use crate::fieldnorm::FieldNormReader;
 use crate::postings::Postings;
 use crate::query::bm25::Bm25Weight;
-use crate::query::{Intersection, Scorer};
+use crate::query::position_budget::PositionCharges;
+use crate::query::{Intersection, PositionBudget, Scorer};
 use crate::{DocId, Score};
 
 struct PostingsWithOffset<TPostings> {
@@ -22,6 +23,11 @@ impl<TPostings: Postings> PostingsWithOffset<TPostings> {
 
     pub fn positions(&mut self, output: &mut Vec<u32>) {
         self.postings.positions_with_offset(self.offset, output)
+    }
+
+    /// The number of positions [`Self::positions`] writes for the current document.
+    pub fn term_freq(&self) -> u32 {
+        self.postings.term_freq()
     }
 }
 
@@ -58,6 +64,7 @@ pub struct PhraseScorer<TPostings: Postings> {
     left_slops: Vec<u8>,
     positions_buffer: Vec<u32>,
     slops_buffer: Vec<u8>,
+    charges: PositionCharges,
 }
 
 /// Returns true if and only if the two sorted arrays contain a common element
@@ -232,6 +239,7 @@ fn intersection_exists_with_slop(
 ///
 /// left_slops is allowed to be empty, which equals to a slop of 0 so far.
 #[inline]
+#[expect(clippy::too_many_arguments)]
 fn intersection_count_with_carrying_slop(
     left_positions: &mut Vec<u32>,
     left_slops: &mut Vec<u8>,
@@ -240,6 +248,7 @@ fn intersection_count_with_carrying_slop(
     update_left: bool,
     positions_buffer: &mut Vec<u32>,
     slops_buffer: &mut Vec<u8>,
+    charges: &mut PositionCharges,
 ) -> u32 {
     let mut left_index = 0;
     let mut right_index = 0;
@@ -253,17 +262,24 @@ fn intersection_count_with_carrying_slop(
         return 0;
     }
 
-    let add_val = |val: (u8, u32), new_left: &mut Vec<u32>, new_slops: &mut Vec<u8>| {
+    // Returns false when the growth of a buffer was refused: the intersection is then abandoned.
+    let mut add_val = |val: (u8, u32), new_left: &mut Vec<u32>, new_slops: &mut Vec<u8>| {
         if update_left {
             let pos_exists = new_left.last().map(|v| *v == val.1).unwrap_or(false);
             if pos_exists {
                 let last_slop = new_slops.last_mut().unwrap();
                 *last_slop = (*last_slop).min(val.0);
             } else {
+                if !charges.reserve(new_left, new_left.len() + 1)
+                    || !charges.reserve(new_slops, new_slops.len() + 1)
+                {
+                    return false;
+                }
                 new_left.push(val.1);
                 new_slops.push(val.0);
             }
         }
+        true
     };
     loop {
         let left_val = left_positions[left_index];
@@ -280,11 +296,13 @@ fn intersection_count_with_carrying_slop(
                 };
 
             let mut new_slop = distance;
-            add_val(
+            if !add_val(
                 (new_slop as u8, smaller_val),
                 positions_buffer,
                 slops_buffer,
-            );
+            ) {
+                return count;
+            }
             while smaller_val_idx + 1 < smaller_val_positions.len() {
                 // there could be a better match
                 let next_val = smaller_val_positions[smaller_val_idx + 1];
@@ -298,10 +316,14 @@ fn intersection_count_with_carrying_slop(
                 smaller_val_idx += 1;
                 // better slop
                 new_slop = slop_so_far as u32 + distance;
-                add_val((new_slop as u8, next_val), positions_buffer, slops_buffer);
+                if !add_val((new_slop as u8, next_val), positions_buffer, slops_buffer) {
+                    return count;
+                }
             }
 
-            add_val((new_slop as u8, larger_val), positions_buffer, slops_buffer);
+            if !add_val((new_slop as u8, larger_val), positions_buffer, slops_buffer) {
+                return count;
+            }
             count += 1;
             left_index += 1;
             right_index += 1;
@@ -318,8 +340,10 @@ fn intersection_count_with_carrying_slop(
                 let slop_so_far: u8 = *left_slops.last().unwrap_or(&0);
                 for right_val in &right_positions[right_index..] {
                     let new_slop = left_val.abs_diff(*right_val) + slop_so_far as u32;
-                    if new_slop <= max_slop {
-                        add_val((new_slop as u8, *right_val), positions_buffer, slops_buffer);
+                    if new_slop <= max_slop
+                        && !add_val((new_slop as u8, *right_val), positions_buffer, slops_buffer)
+                    {
+                        return count;
                     }
                 }
             } else {
@@ -328,8 +352,10 @@ fn intersection_count_with_carrying_slop(
                     let left_val = left_positions[left_idx];
                     let slop_so_far = *left_slops.get(left_idx).unwrap_or(&0);
                     let new_slop = left_val.abs_diff(right_val) + slop_so_far as u32;
-                    if new_slop <= max_slop {
-                        add_val((new_slop as u8, left_val), positions_buffer, slops_buffer);
+                    if new_slop <= max_slop
+                        && !add_val((new_slop as u8, left_val), positions_buffer, slops_buffer)
+                    {
+                        return count;
                     }
                 }
             };
@@ -367,15 +393,19 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
             fieldnorm_reader,
             slop,
             0,
+            None,
         )
     }
 
+    /// With a `position_budget`, the scorer charges it before each growth of a position buffer
+    /// past its initial capacity (see [`PositionBudget`]).
     pub(crate) fn new_with_offset(
         term_postings_with_offset: Vec<(usize, TPostings)>,
         similarity_weight_opt: Option<Bm25Weight>,
         fieldnorm_reader: FieldNormReader,
         slop: u32,
         offset: usize,
+        position_budget: Option<PositionBudget>,
     ) -> PhraseScorer<TPostings> {
         let (seek_result, mut scorer) = Self::new_danger(
             term_postings_with_offset,
@@ -384,6 +414,7 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
             slop,
             offset,
             0,
+            position_budget,
         );
         if let SeekDangerResult::SeekLowerBound(target) = seek_result {
             if target < TERMINATED {
@@ -404,6 +435,7 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
         slop: u32,
         offset: usize,
         target: DocId,
+        position_budget: Option<PositionBudget>,
     ) -> (SeekDangerResult, PhraseScorer<TPostings>) {
         for (_, postings) in &mut term_postings_with_offset {
             if postings.doc() < target {
@@ -440,6 +472,7 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
             left_slops: Vec::with_capacity(100),
             slops_buffer: Vec::with_capacity(100),
             positions_buffer: Vec::with_capacity(100),
+            charges: PositionCharges::new(position_budget),
         };
         let doc = scorer.doc();
         debug_assert!(doc >= target);
@@ -449,6 +482,8 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
             SeekDangerResult::SeekLowerBound(doc)
         } else if scorer.phrase_match() {
             SeekDangerResult::Found
+        } else if scorer.is_refused() {
+            SeekDangerResult::SeekLowerBound(TERMINATED)
         } else {
             SeekDangerResult::SeekLowerBound(target + 1)
         };
@@ -459,6 +494,12 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
     /// scoring is enabled).
     pub fn phrase_count(&self) -> u32 {
         self.phrase_count
+    }
+
+    /// Whether a growth of a position buffer was refused by the position budget.
+    #[inline]
+    pub(crate) fn is_refused(&self) -> bool {
+        self.charges.is_refused()
     }
 
     pub(crate) fn get_intersection(&mut self) -> &[u32] {
@@ -478,6 +519,9 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
 
     fn phrase_exists(&mut self) -> bool {
         self.compute_phrase_match();
+        if self.is_refused() {
+            return false;
+        }
         if self.has_slop() {
             intersection_exists_with_slop(
                 &self.left_positions,
@@ -491,6 +535,9 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
 
     fn compute_phrase_count(&mut self) -> u32 {
         self.compute_phrase_match();
+        if self.is_refused() {
+            return 0;
+        }
         if self.has_slop() {
             if self.num_terms > 2 {
                 intersection_count_with_carrying_slop(
@@ -501,6 +548,7 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
                     false,
                     &mut self.positions_buffer,
                     &mut self.slops_buffer,
+                    &mut self.charges,
                 )
             } else {
                 intersection_count_with_slop(
@@ -515,20 +563,32 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
         }
     }
 
+    /// Decodes the positions of the current document into the position buffers. Returns early,
+    /// leaving them incomplete, when a growth is refused (`self.is_refused()`).
     fn compute_phrase_match(&mut self) {
         {
-            self.intersection_docset
-                .docset_mut_specialized(0)
-                .positions(&mut self.left_positions);
+            let postings = self.intersection_docset.docset_mut_specialized(0);
+            if !self
+                .charges
+                .reserve(&mut self.left_positions, postings.term_freq() as usize)
+            {
+                return;
+            }
+            postings.positions(&mut self.left_positions);
             if self.has_slop() {
                 self.left_slops.clear();
             }
         }
         for i in 1..self.num_terms - 1 {
             {
-                self.intersection_docset
-                    .docset_mut_specialized(i)
-                    .positions(&mut self.right_positions);
+                let postings = self.intersection_docset.docset_mut_specialized(i);
+                if !self
+                    .charges
+                    .reserve(&mut self.right_positions, postings.term_freq() as usize)
+                {
+                    return;
+                }
+                postings.positions(&mut self.right_positions);
             }
             if self.has_slop() {
                 if self.num_terms > 2 {
@@ -540,7 +600,11 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
                         true,
                         &mut self.positions_buffer,
                         &mut self.slops_buffer,
+                        &mut self.charges,
                     );
+                    if self.is_refused() {
+                        return;
+                    }
                 } else {
                     intersection_count_with_slop(
                         &mut self.left_positions,
@@ -556,9 +620,16 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
                 return;
             }
         }
-        self.intersection_docset
-            .docset_mut_specialized(self.num_terms - 1)
-            .positions(&mut self.right_positions);
+        let postings = self
+            .intersection_docset
+            .docset_mut_specialized(self.num_terms - 1);
+        if !self
+            .charges
+            .reserve(&mut self.right_positions, postings.term_freq() as usize)
+        {
+            return;
+        }
+        postings.positions(&mut self.right_positions);
     }
 
     fn has_slop(&self) -> bool {
@@ -566,26 +637,42 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
     }
 }
 
+// A scorer refused a position buffer growth answers TERMINATED to every call.
 impl<TPostings: Postings> DocSet for PhraseScorer<TPostings> {
     fn advance(&mut self) -> DocId {
+        if self.is_refused() {
+            return TERMINATED;
+        }
         loop {
             let doc = self.intersection_docset.advance();
             if doc == TERMINATED || self.phrase_match() {
                 return doc;
             }
+            if self.is_refused() {
+                return TERMINATED;
+            }
         }
     }
 
     fn seek(&mut self, target: DocId) -> DocId {
+        if self.is_refused() {
+            return TERMINATED;
+        }
         debug_assert!(target >= self.doc());
         let doc = self.intersection_docset.seek(target);
         if doc == TERMINATED || self.phrase_match() {
             return doc;
         }
+        if self.is_refused() {
+            return TERMINATED;
+        }
         self.advance()
     }
 
     fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
+        if self.is_refused() {
+            return SeekDangerResult::SeekLowerBound(TERMINATED);
+        }
         if target < self.doc() {
             return SeekDangerResult::SeekLowerBound(self.doc());
         }
@@ -596,12 +683,17 @@ impl<TPostings: Postings> DocSet for PhraseScorer<TPostings> {
         // The intersection matched. Now let's see if we match the phrase.
         if self.phrase_match() {
             SeekDangerResult::Found
+        } else if self.is_refused() {
+            SeekDangerResult::SeekLowerBound(TERMINATED)
         } else {
             SeekDangerResult::SeekLowerBound(target + 1)
         }
     }
 
     fn doc(&self) -> DocId {
+        if self.is_refused() {
+            return TERMINATED;
+        }
         self.intersection_docset.doc()
     }
 
@@ -717,6 +809,7 @@ mod tests {
                 true,
                 &mut Vec::new(),
                 &mut Vec::new(),
+                &mut PositionCharges::new(None),
             );
         }
         let out: Vec<(u8, u32)> = slops
@@ -726,6 +819,49 @@ mod tests {
             .collect();
         assert_eq!(&out, expected);
         assert_eq!(count, expected_count);
+    }
+
+    #[test]
+    fn test_carry_slop_intersection_charges_slop_buffer_growth() {
+        use crate::query::position_budget::tests::TestCharger;
+        use crate::query::position_budget::PositionCharges;
+        use crate::query::PositionBudget;
+
+        let right: Vec<u32> = (0..300).map(|pos| pos * 2 + 1).collect();
+        for limit in [u64::MAX, 0] {
+            let charger = TestCharger::with_limit(limit);
+            let budget = PositionBudget::new(charger.clone());
+            let mut left: Vec<u32> = (0..300).map(|pos| pos * 2).collect();
+            let mut left_slops = vec![0u8; left.len()];
+            let mut positions_buffer = Vec::with_capacity(100);
+            let mut slops_buffer = Vec::with_capacity(100);
+            let mut charges = PositionCharges::new(Some(budget.clone()));
+            intersection_count_with_carrying_slop(
+                &mut left,
+                &mut left_slops,
+                &right,
+                1,
+                true,
+                &mut positions_buffer,
+                &mut slops_buffer,
+                &mut charges,
+            );
+            if limit == 0 {
+                assert!(charges.is_refused());
+                assert!(budget.is_refused());
+                assert_eq!(positions_buffer.capacity(), 100);
+                assert_eq!(slops_buffer.capacity(), 100);
+            } else {
+                assert!(!charges.is_refused());
+                assert_eq!(left.len(), 600);
+                // Both slop buffers grew past 100 entries, and were charged for it.
+                let expected: u64 =
+                    left.capacity() as u64 * 4 + left_slops.capacity() as u64 - 100 * 5;
+                assert_eq!(charger.charged(), expected);
+            }
+            drop(charges);
+            assert_eq!(charger.released(), charger.charged());
+        }
     }
 
     #[test]
@@ -785,6 +921,7 @@ mod bench {
                 true,
                 &mut buffer,
                 &mut slop_buffer,
+                &mut PositionCharges::new(None),
             )
         });
     }
@@ -824,6 +961,7 @@ mod bench {
                 true,
                 &mut buffer,
                 &mut slop_buffer,
+                &mut PositionCharges::new(None),
             )
         });
     }

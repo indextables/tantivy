@@ -1,10 +1,12 @@
+use std::sync::Arc;
+
 use super::{prefix_end, PhrasePrefixScorer};
 use crate::fieldnorm::FieldNormReader;
 use crate::index::SegmentReader;
 use crate::postings::SegmentPostings;
 use crate::query::bm25::Bm25Weight;
 use crate::query::explanation::does_not_match;
-use crate::query::{EmptyScorer, Explanation, Scorer, Weight};
+use crate::query::{EmptyScorer, Explanation, PositionBudget, Scorer, Weight};
 use crate::schema::{IndexRecordOption, Term};
 use crate::{DocId, DocSet, Score};
 
@@ -13,6 +15,8 @@ pub struct PhrasePrefixWeight {
     prefix: (usize, Term),
     similarity_weight_opt: Option<Bm25Weight>,
     max_expansions: u32,
+    completions: Option<Arc<Vec<Term>>>,
+    position_budget: Option<PositionBudget>,
 }
 
 impl PhrasePrefixWeight {
@@ -29,7 +33,20 @@ impl PhrasePrefixWeight {
             prefix,
             similarity_weight_opt,
             max_expansions,
+            completions: None,
+            position_budget: None,
         }
+    }
+
+    /// Matches the last position against exactly `completions` (sorted, without duplicates)
+    /// instead of the dictionary terms beginning with the prefix.
+    pub(crate) fn set_completions(&mut self, completions: Arc<Vec<Term>>) {
+        self.completions = Some(completions);
+    }
+
+    /// Makes the scorers of this weight charge `position_budget` (see [`PositionBudget`]).
+    pub(crate) fn set_position_budget(&mut self, position_budget: PositionBudget) {
+        self.position_budget = Some(position_budget);
     }
 
     fn fieldnorm_reader(&self, reader: &SegmentReader) -> crate::Result<FieldNormReader> {
@@ -65,6 +82,24 @@ impl PhrasePrefixWeight {
         }
 
         let inv_index = reader.inverted_index(self.prefix.1.field())?;
+        if let Some(completions) = &self.completions {
+            let mut suffixes = Vec::with_capacity(completions.len());
+            for completion in completions.iter() {
+                if let Some(postings) =
+                    inv_index.read_postings(completion, IndexRecordOption::WithFreqsAndPositions)?
+                {
+                    suffixes.push(postings);
+                }
+            }
+            return Ok(Some(PhrasePrefixScorer::new(
+                term_postings_list,
+                similarity_weight_opt,
+                fieldnorm_reader,
+                suffixes,
+                self.prefix.0,
+                self.position_budget.clone(),
+            )));
+        }
         let mut stream = inv_index
             .terms()
             .range()
@@ -109,6 +144,7 @@ impl PhrasePrefixWeight {
             fieldnorm_reader,
             suffixes,
             self.prefix.0,
+            self.position_budget.clone(),
         )))
     }
 }
@@ -145,9 +181,10 @@ impl Weight for PhrasePrefixWeight {
 #[cfg(test)]
 mod tests {
     use crate::collector::DocSetCollector;
-    use crate::docset::TERMINATED;
+    use crate::docset::{SeekDangerResult, TERMINATED};
     use crate::index::Index;
-    use crate::query::{EnableScoring, PhrasePrefixQuery, Query};
+    use crate::query::position_budget::tests::TestCharger;
+    use crate::query::{EnableScoring, PhrasePrefixQuery, PositionBudget, Query};
     use crate::schema::{Schema, TEXT};
     use crate::{DocSet, IndexWriter, Term};
 
@@ -271,7 +308,8 @@ mod tests {
         ]);
         assert_eq!(matching_docs(&index, &gapped)?, vec![0]);
         // One leading term and a gap (positions 0, 2).
-        let gapped_single = PhrasePrefixQuery::new_with_offset(vec![(0, term("aa")), (2, term("d"))]);
+        let gapped_single =
+            PhrasePrefixQuery::new_with_offset(vec![(0, term("aa")), (2, term("d"))]);
         assert_eq!(matching_docs(&index, &gapped_single)?, vec![1]);
         // Leading terms that do not start at offset 0 (positions 1, 2, 4).
         let shifted = PhrasePrefixQuery::new_with_offset(vec![
@@ -280,6 +318,116 @@ mod tests {
             (4, term("d")),
         ]);
         assert_eq!(matching_docs(&index, &shifted)?, vec![0]);
+        Ok(())
+    }
+
+    #[test]
+    pub fn test_phrase_prefix_from_completions() -> crate::Result<()> {
+        let index = create_index(&["aa bb dd", "aa bb de", "aa bb df", "dd", "aa bb cc dd"])?;
+        let text_field = index.schema().get_field("text").unwrap();
+        let term = |text: &str| Term::from_field_text(text_field, text);
+
+        let mut query = PhrasePrefixQuery::new(vec![term("aa"), term("bb"), term("d")]);
+        // Unsorted, with a duplicate and a term absent from the index.
+        query.set_completions(vec![term("df"), term("dz"), term("dd"), term("df")]);
+        // The completion list is the expansion: no cap applies to it.
+        query.set_max_expansions(1);
+        assert_eq!(
+            query.completions(),
+            Some(&[term("dd"), term("df"), term("dz")][..])
+        );
+        // "de" begins with the prefix but is not a completion: the range is not walked.
+        assert_eq!(matching_docs(&index, &query)?, vec![0, 2]);
+
+        // A gap before the last term applies to the completions too.
+        let mut gapped = PhrasePrefixQuery::new_with_offset(vec![
+            (0, term("aa")),
+            (1, term("bb")),
+            (3, term("d")),
+        ]);
+        gapped.set_completions(vec![term("dd")]);
+        assert_eq!(matching_docs(&index, &gapped)?, vec![4]);
+
+        // A leading term absent from the index matches nothing.
+        let mut absent = PhrasePrefixQuery::new(vec![term("zz"), term("d")]);
+        absent.set_completions(vec![term("dd")]);
+        assert_eq!(matching_docs(&index, &absent)?, Vec::<u32>::new());
+
+        // With no leading term, a document matches when it holds a completion.
+        let mut single = PhrasePrefixQuery::new(vec![term("d")]);
+        single.set_completions(vec![term("de"), term("df")]);
+        assert_eq!(matching_docs(&index, &single)?, vec![1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    pub fn test_phrase_prefix_position_budget() -> crate::Result<()> {
+        let many = "aa bb dd ".repeat(150);
+        let many: &'static str = Box::leak(many.into_boxed_str());
+        let index = create_index(&["aa bb dd", many, "aa dd"])?;
+        let text_field = index.schema().get_field("text").unwrap();
+        let term = |text: &str| Term::from_field_text(text_field, text);
+        let searcher = index.reader()?.searcher();
+        let reader = searcher.segment_reader(0);
+        let index_big_first = create_index(&[many, "aa bb dd"])?;
+        let searcher_big_first = index_big_first.reader()?.searcher();
+        // Two leading terms (a phrase scorer inside) and one leading term.
+        for (terms, expected) in [
+            (vec![term("aa"), term("bb"), term("d")], vec![0, 1]),
+            (vec![term("bb"), term("d")], vec![0, 1]),
+        ] {
+            for completions in [false, true] {
+                let new_query = || {
+                    let mut query = PhrasePrefixQuery::new(terms.clone());
+                    if completions {
+                        query.set_completions(vec![term("dd")]);
+                    }
+                    query
+                };
+                assert_eq!(matching_docs(&index, &new_query())?, expected);
+
+                let charger = TestCharger::with_limit(u64::MAX);
+                let budget = PositionBudget::new(charger.clone());
+                let mut query = new_query();
+                query.set_position_budget(budget.clone());
+                assert_eq!(matching_docs(&index, &query)?, expected);
+                // The 150 positions of doc 1 outgrow the leading and completion buffers.
+                assert!(charger.charged() >= 2 * 100 * 4, "{}", charger.charged());
+                assert_eq!(charger.released(), charger.charged());
+                assert!(!budget.is_refused());
+
+                // Refused at doc 1: the scorer stops there.
+                let charger = TestCharger::with_limit(0);
+                let budget = PositionBudget::new(charger.clone());
+                let mut query = new_query();
+                query.set_position_budget(budget.clone());
+                let weight = query.weight(EnableScoring::disabled_from_searcher(&searcher))?;
+                let mut scorer = weight.scorer(reader, 1.0)?;
+                assert_eq!(scorer.doc(), 0);
+                assert_eq!(scorer.advance(), TERMINATED);
+                assert!(budget.is_refused());
+                assert_eq!(scorer.seek(2), TERMINATED);
+                assert_eq!(
+                    scorer.seek_danger(2),
+                    SeekDangerResult::SeekLowerBound(TERMINATED)
+                );
+                // Refused inside `Weight::scorer`: the refused scorer comes back, latched.
+                let charger = TestCharger::with_limit(0);
+                let budget = PositionBudget::new(charger.clone());
+                let mut query = new_query();
+                query.set_position_budget(budget.clone());
+                let weight =
+                    query.weight(EnableScoring::disabled_from_searcher(&searcher_big_first))?;
+                let mut scorer = weight.scorer(searcher_big_first.segment_reader(0), 1.0)?;
+                assert!(budget.is_refused());
+                assert_eq!(scorer.doc(), TERMINATED);
+                assert_eq!(scorer.advance(), TERMINATED);
+                assert_eq!(
+                    scorer.seek_danger(1),
+                    SeekDangerResult::SeekLowerBound(TERMINATED)
+                );
+            }
+        }
         Ok(())
     }
 

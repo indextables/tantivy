@@ -1,8 +1,11 @@
 use std::ops::Bound;
+use std::sync::Arc;
 
 use super::{prefix_end, PhrasePrefixWeight};
 use crate::query::bm25::Bm25Weight;
-use crate::query::{EnableScoring, InvertedIndexRangeWeight, Query, Weight};
+use crate::query::{
+    EnableScoring, InvertedIndexRangeWeight, PositionBudget, Query, TermSetQuery, Weight,
+};
 use crate::schema::{Field, IndexRecordOption, Term};
 
 const DEFAULT_MAX_EXPANSIONS: u32 = 50;
@@ -21,12 +24,14 @@ const DEFAULT_MAX_EXPANSIONS: u32 = 50;
 ///
 /// Using a `PhrasePrefixQuery` on a field requires positions
 /// to be indexed for this field.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PhrasePrefixQuery {
     field: Field,
     phrase_terms: Vec<(usize, Term)>,
     prefix: (usize, Term),
     max_expansions: u32,
+    completions: Option<Arc<Vec<Term>>>,
+    position_budget: Option<PositionBudget>,
 }
 
 impl PhrasePrefixQuery {
@@ -60,12 +65,55 @@ impl PhrasePrefixQuery {
             prefix: terms.pop().unwrap(),
             phrase_terms: terms,
             max_expansions: DEFAULT_MAX_EXPANSIONS,
+            completions: None,
+            position_budget: None,
         }
     }
 
     /// Maximum number of terms to which the last provided term will expand.
+    ///
+    /// It does not apply once [`PhrasePrefixQuery::set_completions`] supplied the expansion.
     pub fn set_max_expansions(&mut self, value: u32) {
         self.max_expansions = value;
+    }
+
+    /// Supplies the expansion of the last term: the last position then matches exactly these
+    /// terms, instead of the terms of each segment's dictionary that begin with the prefix.
+    ///
+    /// No dictionary range is walked when the query is scored and no `max_expansions` cap
+    /// applies, so a caller that has already walked the prefix range (to warm it, for instance)
+    /// hands its list over and the range is walked once. The terms are sorted in term order and
+    /// deduplicated; a term absent from a segment is skipped there. Every completion is tested at
+    /// the last term's own offset.
+    ///
+    /// # Panics
+    ///
+    /// If a completion does not belong to the query's field.
+    pub fn set_completions(&mut self, mut completions: Vec<Term>) {
+        assert!(
+            completions.iter().all(|term| term.field() == self.field),
+            "All completions of a phrase prefix query must belong to its field"
+        );
+        completions.sort_unstable();
+        completions.dedup();
+        self.completions = Some(Arc::new(completions));
+    }
+
+    /// The expansion supplied with [`PhrasePrefixQuery::set_completions`], sorted and
+    /// deduplicated.
+    pub fn completions(&self) -> Option<&[Term]> {
+        self.completions
+            .as_ref()
+            .map(|completions| &completions[..])
+    }
+
+    /// Makes every scorer of this query charge `budget` before each growth, past its initial
+    /// capacity, of a buffer of decoded positions (the leading terms' and the completions'), and
+    /// latch a refusal on it.
+    ///
+    /// See [`PositionBudget`]. Without a budget, the scorers behave as they always have.
+    pub fn set_position_budget(&mut self, budget: PositionBudget) {
+        self.position_budget = Some(budget);
     }
 
     /// The [`Field`] this `PhrasePrefixQuery` is targeting.
@@ -116,13 +164,38 @@ impl PhrasePrefixQuery {
             }
             EnableScoring::Disabled { .. } => None,
         };
-        let weight = PhrasePrefixWeight::new(
+        let mut weight = PhrasePrefixWeight::new(
             self.phrase_terms.clone(),
             self.prefix.clone(),
             bm25_weight_opt,
             self.max_expansions,
         );
+        if let Some(completions) = &self.completions {
+            weight.set_completions(completions.clone());
+        }
+        if let Some(position_budget) = &self.position_budget {
+            weight.set_position_budget(position_budget.clone());
+        }
         Ok(Some(weight))
+    }
+}
+
+// Formats as the derived implementation did, listing the completions and the budget only when set.
+impl std::fmt::Debug for PhrasePrefixQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("PhrasePrefixQuery");
+        debug
+            .field("field", &self.field)
+            .field("phrase_terms", &self.phrase_terms)
+            .field("prefix", &self.prefix)
+            .field("max_expansions", &self.max_expansions);
+        if let Some(completions) = &self.completions {
+            debug.field("completions", completions);
+        }
+        if let Some(position_budget) = &self.position_budget {
+            debug.field("position_budget", position_budget);
+        }
+        debug.finish()
     }
 }
 
@@ -133,6 +206,9 @@ impl Query for PhrasePrefixQuery {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> crate::Result<Box<dyn Weight>> {
         if let Some(phrase_weight) = self.phrase_prefix_query_weight(enable_scoring)? {
             Ok(Box::new(phrase_weight))
+        } else if let Some(completions) = &self.completions {
+            // No leading term: a document matches when it holds one of the completions.
+            TermSetQuery::new(completions.iter().cloned()).weight(enable_scoring)
         } else {
             // There are no prefix. Let's just match the suffix.
             let end_term =
