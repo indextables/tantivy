@@ -827,7 +827,8 @@ mod tests {
 
     fn positions_case_strategy() -> impl Strategy<Value = PositionsCase> {
         let tf = prop_oneof![4 => 1usize..4, 1 => 1usize..300];
-        let doc = (1u32..5, proptest::collection::vec(0u32..1_000, tf));
+        let deltas = tf.prop_flat_map(|tf| proptest::collection::vec(0u32..1_000, tf));
+        let doc = (1u32..5, deltas);
         let term = proptest::collection::vec(doc, 0..300).prop_map(|docs| {
             let mut doc_id = 0u32;
             docs.into_iter()

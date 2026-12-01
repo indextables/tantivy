@@ -1827,6 +1827,14 @@ mod positions_block_tests {
         assert_eq!(check(&segments, Some(Order::Desc)), 0);
     }
 
+    fn words_strategy() -> impl Strategy<Value = Vec<usize>> {
+        prop_oneof![
+            4 => proptest::collection::vec(0..WORDS.len(), 0..6),
+            // Some docs with many repetitions, so blocks hold hundreds of positions.
+            1 => (0..WORDS.len(), 0usize..300).prop_map(|(w, n)| vec![w; n]),
+        ]
+    }
+
     fn segment_strategy() -> impl Strategy<Value = SegmentSpec> {
         let num_docs = prop_oneof![
             Just(0usize),
@@ -1836,15 +1844,13 @@ mod positions_block_tests {
             Just(129),
             0usize..300,
         ];
-        let words = prop_oneof![
-            4 => proptest::collection::vec(0..WORDS.len(), 0..6),
-            // Some docs with many repetitions, so blocks hold hundreds of positions.
-            1 => (0..WORDS.len(), 0usize..300).prop_map(|(w, n)| vec![w; n]),
-        ];
-        (
-            proptest::collection::vec((words, 0u64..1_000), num_docs),
-            prop_oneof![Just(None), (1u64..5).prop_map(Some)],
-        )
+        (num_docs, prop_oneof![Just(None), (1u64..5).prop_map(Some)])
+            .prop_flat_map(|(num_docs, delete_modulo)| {
+                (
+                    proptest::collection::vec((words_strategy(), 0u64..1_000), num_docs),
+                    Just(delete_modulo),
+                )
+            })
             .prop_map(|(docs, delete_modulo)| SegmentSpec {
                 docs: docs
                     .into_iter()
