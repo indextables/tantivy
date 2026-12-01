@@ -572,3 +572,53 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "unstable"))]
+mod bench {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+    use test::Bencher;
+
+    use super::PostingsSerializer;
+    use crate::fieldnorm::FieldNormReader;
+    use crate::schema::IndexRecordOption;
+
+    const NUM_DOCS: u32 = 1 << 20;
+
+    /// One term present in every 4th doc of a 1M-doc segment (2048 full blocks).
+    fn bench_serialize_term(b: &mut Bencher, use_reference_block_max: bool) {
+        let mut rng = StdRng::seed_from_u64(403);
+        let fieldnorm_ids: Vec<u8> = (0..NUM_DOCS).map(|_| rng.random_range(5u8..60)).collect();
+        let docs_and_tfs: Vec<(u32, u32)> = (0..NUM_DOCS)
+            .step_by(4)
+            .map(|doc| (doc, rng.random_range(1u32..8)))
+            .collect();
+        let reader = FieldNormReader::for_test_from_ids(fieldnorm_ids);
+        let mut serializer =
+            PostingsSerializer::new(25.0, IndexRecordOption::WithFreqs, Some(reader));
+        serializer.use_reference_block_max = use_reference_block_max;
+        let mut output = Vec::new();
+        b.iter(|| {
+            output.clear();
+            serializer.new_term(docs_and_tfs.len() as u32, true);
+            for &(doc, tf) in &docs_and_tfs {
+                serializer.write_doc(doc, tf);
+            }
+            serializer
+                .close_term(docs_and_tfs.len() as u32, &mut output)
+                .unwrap();
+            serializer.clear();
+            output.len()
+        });
+    }
+
+    #[bench]
+    fn bench_serialize_term_block_max_reference(b: &mut Bencher) {
+        bench_serialize_term(b, true);
+    }
+
+    #[bench]
+    fn bench_serialize_term_block_max(b: &mut Bencher) {
+        bench_serialize_term(b, false);
+    }
+}
