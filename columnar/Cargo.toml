@@ -78,3 +78,6 @@ zstd-compression = ["sstable/zstd-compression"]
 # Compresses the blocks of plain-encoded Str and Bytes columns with OnPair16.
 # Without it, blocks are written raw, and reading an OnPair16 block returns an error.
 plain_codec = ["dep:onpair"]
+# Benchmarking only: always use the portable u64 min/max kernel of the column serializer,
+# skipping the runtime AVX2/AVX-512 dispatch (an A/B arm for that dispatch).
+portable-min-max = []

@@ -33,6 +33,7 @@ Now:
 | Line fit | `Line::train_from_slice(&[u64])`: calls the same `train_from` with the same arguments as `Line::train` did, without the dynamic iterators. `Line::train` is now test-only (it is the reference). | `u64_based/line.rs` |
 | Bit-packer | `BitPacker::write_batch(&mut self, vals: &[u64], num_bits, output)`: the exact arithmetic of `write`, per value, but completed words go to a 2 KiB stack buffer and reach `output` in one `write_all` per 256 values. Scalar (bit-packing at an arbitrary running bit offset has a serial dependency; the gain is the removed per-word dynamic `write_all`). `BitPacker::write` is unchanged. | `bitpacker/src/bitpacker.rs` |
 | Bench | `columnar/benches/bench_serialize_u64.rs` (binggan, public API only, so the same file measures the base). | new |
+| Bench arm | Cargo feature `portable-min-max` (tantivy-columnar, off by default, benchmarking only): always use the portable min/max kernel, skipping the runtime dispatch. | `columnar/Cargo.toml`, `min_max.rs` |
 
 Public API additions (all additive, no signature changed): `Iterable::try_for_each_block`,
 `iterable::ITERABLE_BLOCK_LEN`, `ColumnCodecEstimator::{collect_block, serialize_blocks}`,
@@ -118,20 +119,69 @@ coalescing non-contiguous ranges, gcd skipping part of each block) each made the
 - aarch64 (`aarch64-unknown-linux-gnu`): `cargo check --all-targets` clean for both crates;
   lib tests run under qemu-user 8.2.2: tantivy-columnar 225 passed (default features),
   tantivy-bitpacker 27 passed (incl. the NEON/SVE filter tests and the new `write_batch` tests).
-  **Caveat:** the bitpacker test binary intermittently dies with SIGSEGV under qemu when its
-  tests run multi-threaded (base f82f2bc0 also does: 1/60 runs; this branch: about 5/50 in an
-  alternating A/B). Never single-threaded (0/30), never with only the `filter_vec` tests or
-  only the others (0/40 each), and also with SVE disabled (`-cpu max,sve=off`, 1/40). With gdb
-  on qemu's gdbstub (`handle SIGSEGV stop`), the crashing run never delivered a SIGSEGV to the
-  guest: the gdb connection just closed, i.e. **qemu itself crashed**. A memory fault in the
-  program would be delivered to the guest. The bitpacker change contains no `unsafe`. Worth
-  confirming on real aarch64 hardware (see open questions).
+  **Caveat:** under qemu the bitpacker test binary sometimes dies with SIGSEGV when its tests
+  run in parallel. This happens on the base too, so it is not new, but this branch hits it
+  more often. See "aarch64 / qemu SIGSEGV" below for the numbers and how to reproduce it. An
+  indextables issue tracks one `cargo test -p tantivy-bitpacker` run on real aarch64 hardware
+  before this lands.
 - MSRV: `cargo +1.91 check -p tantivy-columnar -p tantivy-bitpacker --all-targets` clean
   (`rust-version` in Cargo.toml is 1.91; nothing newer than 1.89 features is used:
   `avx512f` target feature and let chains, both stable before 1.91).
 - `cargo clippy -p tantivy-columnar -p tantivy-bitpacker --all-targets`: the same three
   warnings as on the base (derivable `Default` for `BlockwiseLinearEstimator`, two in
   pre-existing integration tests); none new. `cargo +nightly fmt` applied.
+
+## aarch64 / qemu SIGSEGV
+
+Environment: x86_64 cloud VM, Ubuntu packages `gcc-aarch64-linux-gnu`, `qemu-user`
+(qemu-aarch64 8.2.2, Debian 1:8.2.2+ds-0ubuntu1.18) and `gdb-multiarch`; rustup target
+`aarch64-unknown-linux-gnu`; debug test binaries.
+
+Numbers (each "run" is one full execution of the tantivy-bitpacker lib test binary, default
+multi-threaded harness, unless stated):
+
+| Binary / mode | SIGSEGV runs |
+|---|---|
+| this branch vs base, **alternating** in one loop, same load | branch **5/50**, base **0/50** |
+| base f82f2bc0, separate loops | 0/25, then 1/60 (so **0-1/60**) |
+| branch, `--test-threads=1` | 0/30 |
+| branch, only the `filter_vec` tests | 0/40 |
+| branch, everything except `filter_vec` | 0/40 |
+| branch, `--skip write_batch` (base's test set) | 3/25 |
+| branch, `-cpu max,sve=off` | 1/40 |
+| branch, `-cpu max` | 4/40 |
+
+Diagnosis: with gdb attached through qemu's gdbstub and `handle SIGSEGV stop`, the crashing run
+never delivered a SIGSEGV to the guest. gdb printed "Remote connection closed", i.e. the qemu
+process itself crashed. A memory fault in the test program would have been delivered to the
+guest and stopped gdb. The bitpacker change (`write_batch`) contains no `unsafe`; the crash
+needs the SVE/NEON `filter_vec` tests running alongside the others, and still happens with
+SVE disabled. Best explanation: a qemu-user bug with multi-threaded guests, and this binary's
+longer runtime (the new 2000-case proptest) and different code layout expose it more. Not
+proven; hence the run on real hardware.
+
+Reproduce (from the repo root, branch checked out):
+
+```sh
+sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user gdb-multiarch
+rustup target add aarch64-unknown-linux-gnu
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"
+cargo test -p tantivy-bitpacker --lib --target aarch64-unknown-linux-gnu --no-run
+BIN=$(ls -t target/aarch64-unknown-linux-gnu/debug/deps/tantivy_bitpacker-* | grep -v '\.d$' | head -1)
+f=0; for i in $(seq 1 50); do qemu-aarch64 -L /usr/aarch64-linux-gnu "$BIN" -q >/dev/null 2>&1 || f=$((f+1)); done; echo "$f/50"
+# Same loop on a base f82f2bc0 build (e.g. a worktree with its own CARGO_TARGET_DIR) for the A/B;
+# alternate the two binaries inside one loop to share the load.
+# Guest or emulator? Run under gdb until it crashes:
+qemu-aarch64 -L /usr/aarch64-linux-gnu -g 20001 "$BIN" -q & sleep 0.3
+gdb-multiarch -q -batch -ex "set sysroot /usr/aarch64-linux-gnu" -ex "file $BIN" \
+  -ex "target remote :20001" -ex "handle SIGSEGV stop" -ex c -ex "thread apply all bt 12"
+# A guest fault stops with "Program received signal SIGSEGV" and a backtrace;
+# an emulator crash ends with "Remote connection closed".
+```
+
+On real aarch64 hardware: `cargo test -p tantivy-bitpacker` a few dozen times (plain
+`for i in $(seq 1 30); do cargo test -q -p tantivy-bitpacker --lib || break; done`).
 
 ## Bench numbers (indicative only)
 
@@ -172,34 +222,44 @@ the portable kernel (same build otherwise), two alternating runs gave random u64
 9.04/9.66 vs 9.78/10.65: noise. The gain comes from batching and removing per-value dynamic
 dispatch; min/max is a small part of the stage once the rest is block-wise.
 
+Workstation A/B (queued in the #385 timing chain), three arms:
+
+```sh
+# base
+git checkout f82f2bc0 && cargo bench -p tantivy-columnar --bench bench_serialize_u64
+# branch, dispatched kernel
+git checkout 521e1f63 && cargo bench -p tantivy-columnar --bench bench_serialize_u64   # or this branch's head
+# branch, portable kernel forced
+cargo bench -p tantivy-columnar --bench bench_serialize_u64 --features portable-min-max
+```
+
+(The bench file did not exist at f82f2bc0: copy `columnar/benches/bench_serialize_u64.rs` and its
+`[[bench]]` entry onto the base checkout; it uses only the public API.)
+
 ## Draft fork-contributions row (for the indextables repo)
 
 | Item | Upstreamable | Summary |
 |---|---|---|
-| FORK-n (SIMD-1, issue #403 item 1) | upstreamable: yes | Block-wise u64 column encoding in tantivy-columnar/tantivy-bitpacker: `Iterable::try_for_each_block` (merge sources decode with `get_range`, shuffled merges coalesce contiguous runs), block-wise stats with runtime-dispatched (AVX-512F/AVX2/portable) min/max and gcd only while > 1, block-wise estimators, slice-based line fit, batched `BitPacker::write_batch`. Bit-exact on-disk output (proptested against a verbatim copy of the scalar path, incl. whole writer and merge outputs); additive API only; no new dependency. Indicatively ~3.5x on serialization and ~3x on stacked numeric merges. |
+| FORK-40 (SIMD-1, issue #403 item 1) | upstreamable: yes | Block-wise u64 column encoding in tantivy-columnar/tantivy-bitpacker: `Iterable::try_for_each_block` (merge sources decode with `get_range`, shuffled merges coalesce contiguous runs), block-wise stats with runtime-dispatched (AVX-512F/AVX2/portable) min/max and gcd only while > 1, block-wise estimators, slice-based line fit, batched `BitPacker::write_batch`. Bit-exact on-disk output (proptested against a verbatim copy of the scalar path, incl. whole writer and merge outputs); additive API only; no new dependency. Indicatively ~3.5x on serialization and ~3x on stacked numeric merges. |
 
-## Open questions
+## Decisions (coordinator, 2026-12-01) and follow-ups
 
-1. **Keep the runtime dispatch?** It is correct and tested, but buys nothing measurable here
-   (see above), and it is the only new `unsafe` (three call sites). Dropping it leaves the
-   portable kernel, which LLVM vectorizes at the baseline target anyway. It may matter more on
-   the owner's workstation or after the other items of #403; decide after the A/B there.
-2. **aarch64 on hardware.** Only `cargo check` and qemu-user runs here. The intermittent qemu
-   crash (above) also happens on the base, and gdb shows the emulator, not the guest, crashing;
-   still, run `cargo test -p tantivy-bitpacker` on a real aarch64 machine (e.g. Graviton or
-   Apple silicon) before calling it settled.
-3. **Shuffled merges** gain 1.8x only. The values side now uses one `get_range` per contiguous
-   run, but the run detection still visits every row address and the index merge is untouched.
-   A shuffled order made of long runs (the index-sorting case) gets more; short interleavings
-   get less. Out of scope for item 1.
-4. **i64/f64/DateTime sources in merges**: `MonotonicMappingColumn` deliberately does not
-   implement `get_range` (its comment cites a regression), so for mapped types each block is
-   still decoded with statically dispatched `get_val` calls inside the wrapper (one dynamic
-   call per block, not per value). Stacked i64 merges reach the same speedup as u64 here, so
-   this was left alone.
-5. **Stack use**: up to about 34 KiB of stack buffers on the serialization path (four 8 KiB
-   blocks plus 2 KiB). Fine for normal threads; flag it if the indexer runs on small custom
-   stacks. Smaller blocks (e.g. 256) would trade that for more dynamic calls.
-6. The bench is binggan (like the other columnar benches), not criterion.
-7. The working-tree toolchain here is 1.97.0 (PORT-NOTES P1 used 1.100.1); the task named MSRV
-   1.99 while `Cargo.toml` says `rust-version = "1.91"`; 1.91 was checked as the stricter bound.
+1. **FORK-40.**
+2. **Runtime dispatch:** kept for now. The workstation A/B above (base / dispatched / portable)
+   decides: if the dispatched arm is still noise against the portable arm, drop the dispatch
+   (and with it the only new `unsafe` and the `portable-min-max` feature).
+3. **aarch64 on hardware:** deferred to an indextables issue: one `cargo test -p
+   tantivy-bitpacker` series on real aarch64 before this lands (see "aarch64 / qemu SIGSEGV").
+4. **Shuffled merges (1.9x): follow-up item.** What is left there is the row-address walking
+   (`MergedColumnValues::try_for_each_block` visits every `RowAddr` and calls `value_row_ids`
+   per row, in both passes) plus the column-index merge (`merge_column_index`, shuffled), not
+   the value encoding.
+5. MSRV is tantivy's `rust-version`, 1.91 (checked); the 1.99 in the brief is the indextables
+   workspace MSRV.
+
+Still open, no action requested:
+- i64/f64/DateTime merge sources go through `MonotonicMappingColumn`, which deliberately has no
+  `get_range` (one dynamic call per block, statically dispatched `get_val` inside). Stacked i64
+  merges already match u64.
+- Stack use: up to about 34 KiB of stack buffers on the serialization path.
+- The bench is binggan (like the other columnar benches), not criterion.

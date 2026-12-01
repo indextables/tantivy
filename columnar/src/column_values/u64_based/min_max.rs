@@ -6,6 +6,8 @@
 //! min/max, `vpminuq`/`vpmaxuq`). The best variant the running CPU supports is picked at
 //! call time with `is_x86_feature_detected!`. On aarch64, NEON is part of the baseline, so the
 //! portable function is used as is. Every variant computes the same mathematical result.
+//!
+//! The `portable-min-max` feature (benchmarking only) always uses the portable function.
 
 /// Returns `(min, max)` of `vals`, or `None` if `vals` is empty.
 #[inline]
@@ -16,7 +18,7 @@ pub(crate) fn min_max_u64(vals: &[u64]) -> Option<(u64, u64)> {
     Some(dispatch(vals))
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(feature = "portable-min-max")))]
 #[inline]
 fn dispatch(vals: &[u64]) -> (u64, u64) {
     // Short slices are not worth the feature check.
@@ -35,19 +37,23 @@ fn dispatch(vals: &[u64]) -> (u64, u64) {
     min_max_portable(vals)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(any(not(target_arch = "x86_64"), feature = "portable-min-max"))]
 #[inline]
 fn dispatch(vals: &[u64]) -> (u64, u64) {
     min_max_portable(vals)
 }
 
 #[cfg(target_arch = "x86_64")]
+// Unused outside tests when `portable-min-max` disables the dispatch.
+#[cfg_attr(feature = "portable-min-max", allow(dead_code))]
 #[target_feature(enable = "avx2")]
 fn min_max_avx2(vals: &[u64]) -> (u64, u64) {
     min_max_portable(vals)
 }
 
 #[cfg(target_arch = "x86_64")]
+// Unused outside tests when `portable-min-max` disables the dispatch.
+#[cfg_attr(feature = "portable-min-max", allow(dead_code))]
 #[target_feature(enable = "avx512f")]
 fn min_max_avx512(vals: &[u64]) -> (u64, u64) {
     min_max_portable(vals)
