@@ -182,9 +182,8 @@ scores per doc from fieldnorms on both paths.
   AVX-512 and NEON re-check is queued for the workstation's #385 timing run (commit
   `22ddd65`, `MERGE_BENCH_REMAP_ONLY=1 cargo bench --bench merge_segments`, base
   `f82f2bc0` against this branch). The portable loop stays on the branch until then.
-- Positions fields keep the per-doc path. A block path for them would need bulk position
-  copying (positions are delta-encoded per doc and read through `PositionReader`);
-  separate item.
+- Positions fields keep the per-doc path on this branch. Done separately as FORK-47
+  (`cleanroom/merge-positions-block`, see `MERGE-POSITIONS-NOTES.md` there).
 - `merged_doc_id_map` (`Vec<Option<DocId>>` of `max_doc` per segment) and the new
   offset check are rebuilt per field. They depend only on the mapping and could be built
   once per merge; left as is to keep the change minimal. Coordinator: follow-up FORK-46,
