@@ -4,9 +4,8 @@ Working notes for the semantic port of FORK-2, FORK-4, FORK-17 and three small
 predecessor commits from `cleanroom/fork-17` (063a21de, base 129c40f8) onto upstream
 main c65588c2. This file is a resume aid; it is not meant to go upstream.
 
-**Nothing here has been compiled or run.** No cargo command was allowed while porting.
-Every place that may not compile, or whose behavior needs a run to confirm, is marked
-`// PORT-CHECK:` in the code and listed under "PORT-CHECK list".
+Compiled and tested in the P1 round (2026-12-01, `ac234946`, `eb2b47c9`); see "P1 results".
+The ported code compiled as written; the `// PORT-CHECK:` markers stay for review.
 
 ## Source revisions
 
@@ -264,6 +263,32 @@ FORK-17 columnar:
   way as the fork (`unwrap_or(false)`): the stream ends. Review risk: an I/O or
   decompression error is swallowed as end-of-stream; upstream may prefer a fallible
   `advance`. The async/sync block loading itself already returns `io::Result`.
+
+## P1 results
+
+Rust 1.100.1 stable (nightly rustfmt). Code head `eb2b47c9`.
+- `cargo check`: sstable (all features), columnar with each of {none, `plain_codec`,
+  `zstd-compression`, both}, workspace `--all-targets`: clean. Fixes: two test warnings
+  (`compressed_block` gated on `zstd-compression`) and nightly fmt (`ac234946`).
+  `--all-features` on the workspace stops only at the nightly-only `unstable` bench feature.
+- sstable `--all-features`: 76 passed (incl. `test_block_compression_context_stays_within_its_estimate`
+  and the budgeted static-DCtx tests under libzstd 1.6.0); default: 65 passed.
+- columnar, all four feature sets: every target passes (lib 216 / 268 with `plain_codec`,
+  `appending_serializer` 20, `base_directory_stream` 15/16, `dictionary_column` 10/11,
+  `streaming_allocations` 1, `streaming_serializer` 10/11, incl. the plain-column refusal).
+  Byte-parity tests unmodified and green. One test changed (`eb2b47c9`):
+  `footer_refuses_malformed_input` probed version 3 as unknown; V3 is known since #3179,
+  so the probe is 4.
+- No allocation threshold changed.
+- `tantivy` with the core's features (`--no-default-features`, `lz4-compression,mmap,quickwit,zstd-compression`):
+  1409 passed; 2 doctests fail only because they need the `stemmer` feature (upstream,
+  unrelated). Workspace with defaults: 2263 passed, 0 failed.
+- FORK-1 `test_phrase_under_must_not_does_not_panic_on_seek_danger` passes in debug, and
+  fails (the `seek_danger` debug assert) with the scorer change reverted.
+- FORK-34 `dictionary_length_tests` pass at `u32::MAX` and `u32::MAX + 1`.
+- `fastfield::appending_tests` passes.
+- Format constants: `INDEX_FORMAT_VERSION` 7 (oldest 4), columnar `CURRENT_VERSION` V2,
+  `SSTABLE_VERSION` 3.
 
 ## Where to resume
 
