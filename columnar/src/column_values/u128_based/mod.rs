@@ -64,6 +64,49 @@ pub fn serialize_column_values_u128<T: MonotonicallyMappableToU128>(
     Ok(())
 }
 
+/// Same as [`serialize_column_values_u128`], with the memory of the codec reserved from
+/// `budget` before it is allocated.
+///
+/// The reservation covers the tree of distinct values and the temporaries of the compact
+/// space construction. The values are replayed, never buffered.
+pub(crate) fn serialize_column_values_u128_with_budget<T: MonotonicallyMappableToU128>(
+    iterable: &dyn Iterable<T>,
+    budget: Option<Arc<dyn crate::ScratchBudget>>,
+    output: &mut impl io::Write,
+) -> io::Result<()> {
+    use crate::scratch::{Reservation, ScratchOwner, checked_bound};
+    let mut reservation = Reservation::new(budget, ScratchOwner::DistinctValues);
+    reservation.grow(1024)?;
+    let _scope = reservation.enter();
+    let mut values_sorted = std::collections::BTreeSet::new();
+    let mut count = 0;
+    for val in iterable
+        .boxed_iter()
+        .map(MonotonicallyMappableToU128::to_u128)
+    {
+        if !values_sorted.contains(&val) {
+            // Includes tree nodes, the blank heap and all compact-space range vectors,
+            // including simultaneous old/new capacities during growth.
+            reservation.grow(checked_bound(1024, values_sorted.len() + 1, 2048)?)?;
+            values_sorted.insert(val);
+        }
+        count += 1;
+    }
+    let compressor = CompactSpaceCompressor::train_from_sorted(&values_sorted, count);
+    drop(values_sorted);
+    U128Header {
+        num_vals: count,
+        codec_type: U128FastFieldCodecType::CompactSpace,
+    }
+    .serialize(output)?;
+    compressor.compress_into(
+        iterable
+            .boxed_iter()
+            .map(MonotonicallyMappableToU128::to_u128),
+        output,
+    )
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Clone, Copy)]
 #[repr(u8)]
 /// Available codecs to use to encode the u128 (via [`MonotonicallyMappableToU128`]) converted data.

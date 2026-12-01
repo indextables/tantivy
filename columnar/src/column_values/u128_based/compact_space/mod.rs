@@ -184,11 +184,17 @@ impl CompactSpaceCompressor {
             total_num_values += 1u32;
             values_sorted.insert(val);
         }
+        Self::train_from_sorted(&values_sorted, total_num_values)
+    }
+
+    /// Trains the compressor from the set of distinct values and the number of values, with
+    /// their redundancy.
+    pub(super) fn train_from_sorted(values_sorted: &BTreeSet<u128>, total_num_values: u32) -> Self {
         let min_value = *values_sorted.iter().next().unwrap_or(&0);
         let max_value = *values_sorted.iter().last().unwrap_or(&0);
 
         let compact_space =
-            get_compact_space(&values_sorted, total_num_values, COST_PER_BLANK_IN_BITS);
+            get_compact_space(values_sorted, total_num_values, COST_PER_BLANK_IN_BITS);
         let amplitude_compact_space = compact_space.amplitude_compact_space();
 
         assert!(

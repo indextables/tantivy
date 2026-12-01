@@ -1,6 +1,7 @@
 mod column_operation;
 mod column_writers;
 mod serializer;
+mod streaming;
 mod value_index;
 
 use std::collections::HashSet;
@@ -11,9 +12,10 @@ use column_operation::ColumnOperation;
 pub(crate) use column_writers::CompatibleNumericalTypes;
 use common::CountingWriter;
 use common::json_path_writer::JSON_END_OF_PATH;
-pub(crate) use serializer::ColumnarSerializer;
+pub use serializer::ColumnarSerializer;
 use sstable::SSTable;
 use stacker::{Addr, ArenaHashMap, ExpUnrolledLinkedList, MemoryArena};
+pub use streaming::DictionaryValues;
 
 use crate::column_index::{SerializableColumnIndex, SerializableOptionalIndex};
 use crate::column_values::{MonotonicallyMappableToU64, MonotonicallyMappableToU128};

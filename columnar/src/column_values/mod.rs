@@ -268,3 +268,5 @@ impl<T: Copy + PartialOrd + Debug + 'static> ColumnValues<T> for Arc<dyn ColumnV
             .get_row_ids_for_value_range(range, doc_id_range, positions)
     }
 }
+
+pub(crate) use u128_based::serialize_column_values_u128_with_budget;

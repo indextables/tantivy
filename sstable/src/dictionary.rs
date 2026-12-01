@@ -334,6 +334,45 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         self.num_bytes
     }
 
+    /// Upper bound on the sum of decoded block lengths, without decompressing blocks.
+    /// Reads the encoded dictionary slice; callers budgeting source staging must reserve
+    /// `sstable_slice.len()` before calling. Useful when budgeting a dictionary re-encode.
+    pub fn uncompressed_block_bytes_upper_bound(&self) -> io::Result<usize> {
+        let data = self.sstable_slice.read_bytes()?;
+        let mut remaining = data.as_slice();
+        let mut total = 0usize;
+        while remaining.len() >= 4 {
+            let len = u32::from_le_bytes(remaining[..4].try_into().unwrap()) as usize;
+            remaining = &remaining[4..];
+            if len == 0 {
+                return Ok(total);
+            }
+            if len > remaining.len() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let block = &remaining[..len];
+            let decoded = match block[0] {
+                0 => len - 1,
+                1 => {
+                    #[cfg(feature = "zstd-compression")]
+                    {
+                        zstd::bulk::Decompressor::upper_bound(&block[1..]).unwrap_or(1024 * 1024)
+                    }
+                    #[cfg(not(feature = "zstd-compression"))]
+                    {
+                        return Err(io::ErrorKind::Unsupported.into());
+                    }
+                }
+                _ => return Err(io::ErrorKind::InvalidData.into()),
+            };
+            total = total
+                .checked_add(decoded)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            remaining = &remaining[len..];
+        }
+        Err(io::ErrorKind::UnexpectedEof.into())
+    }
+
     /// Decode a DeltaReader up to key, returning the number of terms traversed
     ///
     /// If the key was not found, returns Ok(None).

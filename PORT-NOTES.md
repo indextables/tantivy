@@ -172,12 +172,49 @@ FORK-2:
 - `the_columnar_keeps_the_version_without_plain_columns` reads the version from the last
   8 bytes (version LE u32, then 4 magic bytes).
 
+FORK-4:
+- `columnar/src/columnar/writer/serializer.rs`: `ColumnarSerializer::new` keeps upstream's
+  preallocated directory writer for `ColumnarWriter`; only `try_new` uses
+  `sstable::Writer::new_unbuffered` (the fork used it for both). `finalize` partially
+  moves `self.sstable_range` and then borrows `self.wrt` in a closure: compiled in the
+  fork, same shape here. `ColumnSerializer` now implements `Drop`; `finalize(mut self)`
+  only sets flags.
+- `ColumnSerializer::finalize` no longer clears `prepare_key_buffer` (`check_order`
+  compares the next column with it; `prepare_key` clears before use).
+- `start_serialize_column`, `start_serialize_column_with_codec` narrowed from `pub` to
+  `pub(crate)` now that the type is public (the fork did the same for the former). If
+  upstream wants them public, `has_plain_column` handling is already correct, but the
+  `check_order`/`poisoned` protocol is bypassed.
+- `columnar/src/columnar/writer/streaming.rs` is the fork file plus the plain arms in
+  `write_existing_column`. It relies on `ColumnIndex::{has_value, value_row_ids}`,
+  `Column::num_docs`, `ColumnValues::iter`, `BytesColumn::{ords, num_terms, dictionary,
+  num_rows}`, `Streamer::{advance, key, term_ord}`: all still present upstream by grep.
+- `columnar/src/column_index/optional_index/mod.rs`: `serialize_optional_index` replaced
+  whole; `SerializedBlockMeta { num_non_null_rows: count }` infers `u32` for `count`.
+  Check for now-unused imports.
+- `columnar/src/column_values/u128_based/mod.rs`:
+  `serialize_column_values_u128_with_budget` uses `U128Header { .. }.serialize(output)`
+  (needs `BinarySerializable` in scope; it is imported).
+- `sstable/src/dictionary.rs` `uncompressed_block_bytes_upper_bound`:
+  `zstd::bulk::Decompressor::upper_bound` under zstd 0.14 (same call `block_reader.rs` makes).
+- `columnar/tests/streaming_allocations.rs`: every numeric threshold was measured on the
+  fork base. Upstream allocation changes (zstd 0.14, rand in non-dev deps, estimator
+  changes in `bitpacked.rs`/`blockwise_linear.rs`) can move them. A failure here must be
+  root-caused (is an allocation unreserved?) before a threshold is touched.
+- `columnar/tests/streaming_serializer.rs`: `a_plain_encoded_source_column_is_refused`
+  only compiles with `--features plain_codec` (not a default feature of
+  `tantivy-columnar`; it is a default feature of `tantivy`). Run the columnar tests both
+  with and without it, and with and without `zstd-compression`.
+- Blockwise-linear and linear estimators no longer preallocate 512 values (fork change,
+  kept so a short column stays inside `reserve_column`'s bound). Behavior-neutral; perf
+  on the indexing path should be re-benchmarked by upstream's `bench_column_values_*`.
+
 ## Progress log
 
 - [x] notes written
 - [x] FORK-2 (source + `columnar/tests/dictionary_column.rs`), uncompiled
-- [ ] FORK-4 (source)
-- [ ] FORK-4 (tests)
+- [x] FORK-4 source, uncompiled
+- [x] FORK-4 tests (`columnar/tests/streaming_serializer.rs`, `streaming_allocations.rs`, optional index oracle test), uncompiled
 - [ ] FORK-17 sstable
 - [ ] FORK-17 columnar
 - [ ] FORK-17 tests

@@ -112,6 +112,19 @@ where
         }
     }
 
+    /// Creates a writer without preallocated block or output buffers.
+    ///
+    /// The bytes written are those of a writer created with [`DeltaWriter::new`].
+    pub fn new_unbuffered(wrt: W) -> Self {
+        DeltaWriter {
+            block: Vec::new(),
+            write: CountingWriter::wrap(BufWriter::with_capacity(0, wrt)),
+            value_writer: TValueWriter::default(),
+            stateless_buffer: Vec::new(),
+            block_len: BLOCK_LEN,
+        }
+    }
+
     pub fn set_block_len(&mut self, block_len: usize) {
         self.block_len = block_len
     }

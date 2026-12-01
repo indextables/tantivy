@@ -50,7 +50,8 @@ pub struct BlockwiseLinearEstimator {
 impl Default for BlockwiseLinearEstimator {
     fn default() -> Self {
         Self {
-            block: Vec::with_capacity(BLOCK_SIZE as usize),
+            // Not preallocated: a short column never fills a block.
+            block: Vec::new(),
             values_num_bytes: 0u64,
             meta_num_bytes: 0u64,
         }
@@ -127,7 +128,7 @@ impl BlockwiseLinearCodec {
         wrt: &mut dyn Write,
     ) -> io::Result<()> {
         stats.serialize(wrt)?;
-        let mut buffer = Vec::with_capacity(BLOCK_SIZE as usize);
+        let mut buffer = Vec::with_capacity(stats.num_rows.min(BLOCK_SIZE) as usize);
         let num_blocks = compute_num_blocks(stats.num_rows) as usize;
         let mut blocks = Vec::with_capacity(num_blocks);
 

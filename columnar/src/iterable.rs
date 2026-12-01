@@ -3,6 +3,9 @@ use std::sync::Arc;
 
 use crate::{ColumnValues, RowId};
 
+/// A replayable value source. Each call must yield an independent iterator with the
+/// same contents; serializers may interleave multiple replays. Source implementations
+/// are responsible for budgeting any decoder, spool, or iterator storage they allocate.
 pub trait Iterable<T = u64> {
     fn boxed_iter(&self) -> Box<dyn Iterator<Item = T> + '_>;
 }
