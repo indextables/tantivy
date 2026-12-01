@@ -41,6 +41,7 @@ use std::ops::Range;
 use merge::ValueMerger;
 
 mod block_match_automaton;
+mod budgeted;
 mod delta;
 mod dictionary;
 pub mod merge;
@@ -50,6 +51,7 @@ pub mod value;
 mod index;
 pub use index::{BlockAddr, SSTableIndex, SSTableIndexBuilder};
 pub(crate) mod vint;
+pub use budgeted::{BudgetedBlockStream, DecodeBudget};
 pub use common::{KeyTracking, WithoutKeys};
 pub use dictionary::{Dictionary, TermOrdHit};
 pub use streamer::{Streamer, StreamerBuilder};
@@ -60,6 +62,8 @@ use value::{VecU32ValueReader, VecU32ValueWriter};
 
 pub use self::block_reader::BlockReader;
 pub use self::delta::{DeltaReader, DeltaWriter};
+#[cfg(feature = "zstd-compression")]
+pub use self::delta::zstd_compression_context_num_bytes;
 pub use self::merge::VoidMerge;
 use self::value::{U64MonotonicValueReader, U64MonotonicValueWriter, ValueReader, ValueWriter};
 use crate::value::{RangeValueReader, RangeValueWriter};
@@ -336,7 +340,25 @@ where
     }
 
     pub fn flush_block_if_required(&mut self) -> io::Result<()> {
-        if let Some(byte_range) = self.delta_writer.flush_block_if_required()? {
+        let byte_range = self.delta_writer.flush_block_if_required()?;
+        self.add_flushed_block(byte_range);
+        Ok(())
+    }
+
+    /// Ends the current block if it holds an entry, so that the next inserted entry starts
+    /// a new block. A no-op on an empty block.
+    ///
+    /// Values that a [`ValueWriter`] encodes relative to the previous one start afresh in the
+    /// new block: for a [`RangeSSTable`], the next range need not start where the previous
+    /// one ended.
+    pub fn finish_block(&mut self) -> io::Result<()> {
+        let byte_range = self.delta_writer.flush_block()?;
+        self.add_flushed_block(byte_range);
+        Ok(())
+    }
+
+    fn add_flushed_block(&mut self, byte_range: Option<Range<usize>>) {
+        if let Some(byte_range) = byte_range {
             self.index_builder.add_block(
                 &self.previous_key[..],
                 byte_range,
@@ -345,7 +367,6 @@ where
             self.first_ordinal_of_the_block = self.num_terms;
             self.previous_key.clear();
         }
-        Ok(())
     }
 
     pub fn finish(mut self) -> io::Result<W> {

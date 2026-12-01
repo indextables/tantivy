@@ -12,6 +12,19 @@ use super::{BlockReader, value, vint};
 const FOUR_BIT_LIMITS: usize = 1 << 4;
 const VINT_MODE: u8 = 1u8;
 const BLOCK_LEN: usize = 4_000;
+#[cfg(feature = "zstd-compression")]
+const COMPRESSION_LEVEL: i32 = 3;
+
+/// The most memory zstd allocates, outside the Rust allocator, to compress one block of the
+/// writer: the context `ZSTD_estimateCCtxSize` gives for the writer's level, the largest over
+/// every source size. A block is compressed in one call with a context of its own, freed before
+/// the next block; one-shot compression into a buffer of `ZSTD_compressBound` bytes needs no
+/// streaming buffers.
+#[cfg(feature = "zstd-compression")]
+pub fn zstd_compression_context_num_bytes() -> usize {
+    // SAFETY: a pure function of the zstd build and its argument.
+    unsafe { zstd::zstd_safe::zstd_sys::ZSTD_estimateCCtxSize(COMPRESSION_LEVEL) }
+}
 
 /// Incrementally compares delta-encoded keys with a fixed target key.
 pub(crate) struct DeltaKeyComparator {
@@ -149,7 +162,7 @@ where
 
                 let max_len = zstd::zstd_safe::compress_bound(buffer.len());
                 self.block.reserve(max_len);
-                Compressor::new(3)?.compress_to_buffer(buffer, &mut self.block)?;
+                Compressor::new(COMPRESSION_LEVEL)?.compress_to_buffer(buffer, &mut self.block)?;
 
                 // verify compression had a positive impact
                 if self.block.len() < buffer.len() {
@@ -332,6 +345,31 @@ mod tests {
 
     use super::{DeltaKeyComparator, DeltaReader};
     use crate::value::U64MonotonicValueReader;
+
+    #[cfg(feature = "zstd-compression")]
+    #[test]
+    fn test_block_compression_context_stays_within_its_estimate() {
+        let estimate = super::zstd_compression_context_num_bytes();
+        // Around the source-size tiers zstd selects parameters by, and past the largest.
+        for len in [
+            2049,
+            16 << 10,
+            (16 << 10) + 1,
+            (128 << 10) + 1,
+            (256 << 10) + 1,
+            4 << 20,
+        ] {
+            let block: Vec<u8> = (0..len as u32)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                .collect();
+            let mut compressor = zstd::bulk::Compressor::new(super::COMPRESSION_LEVEL).unwrap();
+            let mut out = Vec::with_capacity(zstd::zstd_safe::compress_bound(len));
+            compressor.compress_to_buffer(&block, &mut out).unwrap();
+            // PORT-CHECK: `Compressor::context_mut` and `CCtx::sizeof` under zstd 0.14.
+            let used = compressor.context_mut().sizeof();
+            assert!(used <= estimate, "{len}: {used} > {estimate}");
+        }
+    }
 
     #[test]
     fn test_empty() {
