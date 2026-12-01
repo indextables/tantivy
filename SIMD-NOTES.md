@@ -193,8 +193,8 @@ scores per doc from fieldnorms on both paths.
   and `Cargo.toml` stays unchanged. The 1.99 in the brief is the indextables workspace
   MSRV; 1.100.1 is only the toolchain P1 was built with. This change builds on stable
   1.97.0, and `cargo +1.91 check -p tantivy --all-targets` is clean on Rust 1.91.
-- The test-only switch is a thread-local read in `use_block_remap` under `cfg(test)`;
-  upstream may prefer another way to force the per-doc path in tests.
+- The test-only switch (a thread-local read in `use_block_remap` under `cfg(test)`) that
+  forces the per-doc path: owner decision, keep it as is.
 - aarch64: `cargo clippy -p tantivy --lib --target aarch64-unknown-linux-gnu
   --no-default-features --features mmap,lz4-compression` is clean. The default features
   (zstd-sys) and the test targets (a C dev-dependency) need a cross C compiler this
