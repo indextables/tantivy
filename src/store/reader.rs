@@ -200,6 +200,22 @@ impl StoreReader {
         })
     }
 
+    /// Returns the byte range, in the store file, of the compressed block holding `doc_id`.
+    ///
+    /// Several documents usually share a block. A caller fetching many documents can
+    /// coalesce nearby ranges and warm them up in fewer storage requests.
+    pub fn get_block_byte_range(&self, doc_id: DocId) -> crate::Result<Range<usize>> {
+        Ok(self.block_checkpoint(doc_id)?.byte_range)
+    }
+
+    /// Returns the doc id range and the byte range, in the store file, of every compressed
+    /// block of the store, in doc id order.
+    pub fn get_all_block_byte_ranges(&self) -> Vec<(Range<DocId>, Range<usize>)> {
+        self.block_checkpoints()
+            .map(|checkpoint| (checkpoint.doc_range, checkpoint.byte_range))
+            .collect()
+    }
+
     pub(crate) fn block_data(&self) -> io::Result<OwnedBytes> {
         self.data.read_bytes()
     }
