@@ -93,7 +93,8 @@ fn footer_refuses_malformed_input() {
     for len in [0, 19, 21] {
         assert_invalid(ColumnarFooter::parse(&vec![0u8; len]));
     }
-    for version in [0u32, 3, u32::MAX] {
+    // V1..=V3 are known (V3: plain codec, upstream #3179); 4 is the first unknown version.
+    for version in [0u32, 4, u32::MAX] {
         assert_invalid(ColumnarFooter::parse(&columnar_footer(20, 1, version)));
     }
     let mut bad_magic = columnar_footer(20, 1, 2);
