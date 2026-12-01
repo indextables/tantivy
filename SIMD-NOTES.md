@@ -9,7 +9,8 @@ Like `PORT-NOTES.md`, this file is a working note and is not meant to go upstrea
 
 | FORK | what | commits |
 |---|---|---|
-| FORK-42 | ASCII fast path (block classification, SWAR) | `c96d607f` + the "SWAR only, split out the cache" commit after it. `c96d607f` also contained an SSE2 kernel and the `is_alphanumeric` cache; the second commit removes both, so FORK-42 is the diff `f82f2bc0..<that commit>` (squash for upstream). |
+| FORK-42 | ASCII fast path (block classification, SWAR) | `c96d607f` + `58c47fc5`. `c96d607f` also contained an SSE2 kernel and the `is_alphanumeric` cache; `58c47fc5` removes both, so FORK-42 is the diff `f82f2bc0..58c47fc5` (squash for upstream). |
+| FORK-43 | `is_alphanumeric` cache for the BMP | the commit after `58c47fc5` ("SimpleTokenizer: memoize char::is_alphanumeric ..."), self-contained: the cache module, its two call-site/doc lines and its two tests. |
 
 Coordinator decisions applied (2026-12-01): SWAR only, no `unsafe`; MSRV reported against
 tantivy's own `rust-version` 1.91 (the 1.99 in the brief is the indextables workspace
@@ -35,7 +36,7 @@ on every char. It now keeps a byte offset and finds token boundaries in two step
    alphanumeric, and any stop found past the end is clamped to `text.len()`).
 2. **Non-ASCII, per char.** When the stop bit is a non-ASCII byte, the stream decodes
    chars from there (`text[pos..].chars()`) and classifies each with
-   `char::is_alphanumeric` until it meets a char of the other class (that is the
+   `char::is_alphanumeric` (through the FORK-43 cache at the branch head) until it meets a char of the other class (that is the
    boundary) or an ASCII char (back to step 1).
 
 Each char is classified once, as in the old stream: the search for a token's end starts
@@ -50,6 +51,31 @@ no `unsafe` anywhere in the change. `classify_scalar` (a byte loop over
 `c96d607f`) and dropped: ~10% faster on the scan alone, which is a small share of the
 time, for two `unsafe` blocks.
 
+## FORK-43: `is_alphanumeric` cache
+
+`alnum_cache::is_alphanumeric(c)` replaces `c.is_alphanumeric()` in the char path. It
+stores the answer as one bit per code point U+0000..=U+FFFF (8 KiB of static
+`AtomicU64`s plus a 128-byte "filled" bitmap), filled lazily 64 code points at a time
+**by calling `char::is_alphanumeric`**; above U+FFFF it calls `char::is_alphanumeric`
+directly.
+
+- Why: `char::is_alphanumeric` costs 40-75 ns for common non-ASCII chars (`’` 74 ns,
+  `—` 60 ns, `Ж` 42 ns, `é` 18 ns, `東` 7 ns, standalone loop here) because it searches
+  two Unicode tables. `benches/alice.txt` has 3,255 such chars, which make up about a
+  third of the old tokenizer's time on it, and on non-Latin text it is most of the time.
+- Exactness: no table is baked into the source. Every bit comes from the
+  `char::is_alphanumeric` linked into the binary, so the cache follows the toolchain's
+  Unicode version. A test checks all 1,112,064 chars against std, twice (filling pass,
+  cached pass).
+- Concurrency: a chunk's bits are stored (`Relaxed`) before its `FILLED` bit is set
+  (`Release`); readers load `FILLED` with `Acquire`. Filling is a pure function of the
+  chunk index, so concurrent fills store the same value. Tested with 4 threads filling
+  in different orders.
+- Cost: 8 KiB + 128 B of process-wide static memory; the first lookup in a 64-code-point
+  chunk costs 64 std calls (a few microseconds).
+- Independent of FORK-42: the same module drops into the old char-based tokenizer (the
+  "cache only" column below was built that way), so upstream can take it alone.
+
 ## Invariants
 
 1. For every `&str`, the sequence of `advance()` results and the full `Token` after each
@@ -61,6 +87,7 @@ time, for two `unsafe` blocks.
 3. `offset` is always a char boundary: the block scan only stops on ASCII bytes or on
    the first byte of a non-ASCII char, and the char path advances by `len_utf8`.
 4. No allocation added; `SimpleTokenStream` grows by 24 bytes (`AsciiBlock`).
+   FORK-43 adds 8 KiB + 128 B of static memory.
 5. On-disk output: the tokenizer is the only thing that changed, and by (1) it emits the
    same tokens, offsets and positions, so postings, positions, term dictionaries, doc
    store and fast fields are bit-identical. Merge does not tokenize.
@@ -84,10 +111,13 @@ advancing fails instead of looping.
 | `proptest_ascii_text_matches_reference` | 2000 cases, `[\x00-\x7f]{0,100}` |
 | `proptest_any_string_matches_reference` | 2000 cases, `any::<String>()` |
 | `proptest_classify_kernels` | 2000 random 64-byte blocks (32 random bytes at a random shift) |
+| `test_alnum_cache_matches_std_for_every_char` (FORK-43) | all 1,112,064 chars, twice (filling pass, cached pass) |
+| `test_alnum_cache_concurrent_fill` (FORK-43) | 4 threads filling the BMP cache in different orders |
 
 Mutation check (on `c96d607f`, each mutant applied alone, then reverted): SWAR digit
-bound `'9' + 2`, SSE2 digit range `'0'..='8'`, block skip `end() + 1` and a spurious "is
-ASCII" stop each make several of the tests above fail.
+bound `'9' + 2`, SSE2 digit range `'0'..='8'`, block skip `end() + 1`, a spurious "is
+ASCII" stop, cache bit index `i ^ 1` and the cache returning `false` above the BMP each
+make several of the tests above fail.
 
 ## Bench numbers (indicative only)
 
@@ -102,37 +132,65 @@ numbers below come from criterion bench binaries built for each variant and run
 **interleaved**, 3 rounds; the table shows the median of the 3 means. **Indicative only;
 the real A/B is on the owner's workstation.**
 
-| bench | base `f82f2bc0` | FORK-42 | speedup |
-|---|---|---|---|
-| `simple-tokenize-alice` | 1.066 ms | 0.918 ms | 1.16x |
-| `simple-tokenize-non-ascii` | 1.635 ms | 1.883 ms | **0.87x (slower)** |
-| `default-tokenize-alice` (+ `RemoveLongFilter` + `LowerCaser`) | 1.316 ms | 1.395 ms | 0.94x (noisy: 1.31-1.48) |
-| `dynamic-tokenize-alice` (same filters, boxed) | 1.903 ms | 1.768 ms | 1.08x |
+| bench | base `f82f2bc0` | FORK-42 alone | FORK-43 alone (old tokenizer + cache) | FORK-42 + FORK-43 (branch head) |
+|---|---|---|---|---|
+| `simple-tokenize-alice` | 1.066 ms | 0.918 ms (1.16x) | 0.942 ms (1.13x) | 0.693 ms (1.54x) |
+| `simple-tokenize-non-ascii` | 1.635 ms | 1.883 ms (**0.87x, slower**) | 0.309 ms (5.3x) | 0.401 ms (4.1x) |
+| `default-tokenize-alice` (+ `RemoveLongFilter` + `LowerCaser`) | 1.316 ms | 1.395 ms (0.94x, noisy: 1.31-1.48) | 1.217 ms (1.08x) | 1.148 ms (1.15x) |
+| `dynamic-tokenize-alice` (same filters, boxed) | 1.903 ms | 1.768 ms (1.08x) | 1.659 ms (1.15x) | 1.584 ms (1.20x) |
 
-On its own, FORK-42 falls well short of the 2-4x estimate, and it is slower on
-non-ASCII text. Most of the old tokenizer's time is not the ASCII scan but
-`char::is_alphanumeric` on non-ASCII chars. It searches two Unicode tables and costs
-40-75 ns for common punctuation (`’` 74 ns, `—` 60 ns, `Ж` 42 ns in a standalone loop);
-the fast path still calls it once per non-ASCII char, plus some switching overhead
-between the block scan and the char loop. A variant that, once it meets a non-ASCII
-char, finishes the run char by char was faster on English (1.25x) but slower still on
-non-ASCII (0.73x), so it was not kept.
+Reading:
 
-## Results (FORK-42 state)
+- Neither part reaches the 2-4x estimate on English. Together they give ~1.5x on the
+  bare tokenizer and ~1.15x on the `default` analyzer, where `LowerCaser` and the filter
+  chain now take most of the time.
+- Most of the old tokenizer's time is not the ASCII scan but `char::is_alphanumeric` on
+  non-ASCII chars, which FORK-43 fixes. FORK-42 alone still calls std once per non-ASCII
+  char and adds overhead from switching between the block scan and the char loop, so on
+  its own it is **slower on non-ASCII text** (0.87x).
+- On non-ASCII text, FORK-42 also costs ~25% on top of FORK-43 (0.401 vs 0.309 ms).
+  On English, FORK-42 adds 1.36x on top of FORK-43 (0.942 to 0.693 ms).
+- A FORK-42 variant that, once it meets a non-ASCII char, finishes the run char by char
+  was measured the same way: 1.25x English / 0.73x non-ASCII alone, and no better than
+  the kept variant with the cache. Not kept.
+- Earlier, non-interleaved runs of `c96d607f` (SSE2 + cache) gave 1.69x / 4.4x; separate
+  runs here drift by up to +-30%, so prefer the interleaved table.
+
+## Results
+
+At the branch head (FORK-42 + FORK-43), in this container, stable 1.97.0 unless noted.
 
 | check | result |
 |---|---|
-| `cargo test --lib tokenizer::simple` | ok: 10 passed |
-| `cargo clippy --all-targets` | no warnings in the changed files |
+| `cargo test -p tantivy` (lib unit tests) | ok: 1376 passed, 0 failed, 8 ignored |
+| `cargo test -p tantivy` (doc tests) | ok: 53 passed, 0 failed, 2 ignored |
+| `cargo test -p tantivy --features failpoints --test failpoints` | ok: 5 passed |
+| `cargo test --lib tokenizer::simple`, debug and `--release` | ok: 12 passed in each |
+| MSRV: `cargo +1.91 check --lib --tests` and `cargo +1.91 test --lib tokenizer::simple` (tantivy `rust-version` 1.91) | ok, no warnings; 12 passed |
+| `cargo test --target aarch64-unknown-linux-gnu --lib tokenizer` under `qemu-aarch64` | ok: 70 passed |
+| `cargo clippy --all-targets` (x86_64) and `cargo clippy --lib --tests` (aarch64) | no warnings in the changed files; the existing ones elsewhere (`columnar` derivable impl, `bitpacker` `SVE` name on aarch64, `benches/agg_bench.rs` drop) are unchanged |
 | `cargo +nightly fmt` | applied, clean |
+| `unsafe` in the change | none |
+| On-disk check: alice.txt line by line plus 400 non-ASCII docs, one `TEXT \| STORED` field (`default`) and one `en_stem` field with positions, single-threaded writer, one commit; built at base `f82f2bc0` and at the branch head | `.idx`, `.pos`, `.term`, `.store`, `.fieldnorm`, `.fast`: identical length and hash (`meta.json` / lock files skipped: they hold UUIDs) |
 
-The full suite, MSRV, aarch64 and on-disk checks were run on the branch head (below or
-in the next commit's notes); `c96d607f`'s results (1376 lib tests, 53 doc tests, 5
-failpoints, aarch64 qemu 70 tokenizer tests, byte-identical index files) were for the
-SSE2 + cache version.
+Not run separately: the other workspace crates (`columnar`, `sstable`, `stacker`, ...),
+which do not depend on the tokenizer.
 
-## Draft fork-contributions row (for the indextables repo)
+At `58c47fc5` (FORK-42 alone): `cargo test --lib tokenizer::simple` 10 passed; clippy
+has no warnings in the changed files; fmt clean.
+
+## Draft fork-contributions rows (for the indextables repo)
 
 | id | item | upstreamable | summary |
 |---|---|---|---|
-| FORK-42 | SimpleTokenizer ASCII fast path (#403 SIMD-3) | yes | `SimpleTokenStream` classifies text 64 bytes at a time into ASCII-alnum / non-ASCII bitmasks (safe SWAR, no `unsafe`, all targets) and finds token boundaries with `trailing_zeros`; non-ASCII chars keep the char-based path. Tokens, offsets and positions identical to the old stream (proptests against the old implementation, exhaustive per-byte and per-char tests). Indicative: 1.16x on English, 0.87x on non-Latin text when used alone. |
+| FORK-42 | SimpleTokenizer ASCII fast path (#403 SIMD-3) | yes | `SimpleTokenStream` classifies text 64 bytes at a time into ASCII-alnum / non-ASCII bitmasks (safe SWAR, no `unsafe`, all targets) and finds token boundaries with `trailing_zeros`; non-ASCII chars keep the char-based path. Tokens, offsets and positions identical to the old stream (proptests against the old implementation, exhaustive per-byte and per-char tests). Indicative: 1.16x on English alone, 0.87x on non-Latin text alone; 1.36x on English on top of FORK-43. |
+| FORK-43 | SimpleTokenizer: memoized `char::is_alphanumeric` for the BMP (#403 SIMD-3) | yes | 8 KiB static bitmap of `char::is_alphanumeric` for U+0000..=U+FFFF, filled lazily from std itself (exact by construction, follows the toolchain's Unicode version; checked for every char; lock-free fill with Release/Acquire). Removes the 40-75 ns table search per non-ASCII char. Indicative: 5.3x on non-Latin text and 1.13x on English alone; with FORK-42, 4.1x and 1.54x. Independent of FORK-42. |
+
+## Open questions
+
+- Upstream order: FORK-43 is the bigger and simpler win and does not depend on FORK-42.
+  FORK-42 alone slows non-ASCII text (0.87x), so proposing FORK-43 first, or the two
+  together, avoids a PR that regresses non-Latin languages. On this branch the commits
+  are in the order asked (FORK-42 first).
+- Is FORK-42's 1.36x on English (on top of FORK-43) worth its non-ASCII cost (0.401 vs
+  0.309 ms with the cache)? The workstation A/B should decide; the bench has both corpora.

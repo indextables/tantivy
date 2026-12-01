@@ -39,8 +39,8 @@ impl SimpleTokenStream<'_> {
     ///
     /// ASCII bytes are classified 64 at a time by [`AsciiBlock`] and skipped with bit
     /// operations. A non-ASCII char is decoded and classified by
-    /// `char::is_alphanumeric`, as before. For an ASCII char, `char::is_alphanumeric` and
-    /// `u8::is_ascii_alphanumeric` agree.
+    /// [`alnum_cache::is_alphanumeric`], which equals `char::is_alphanumeric`. For an
+    /// ASCII char, `char::is_alphanumeric` and `u8::is_ascii_alphanumeric` agree.
     #[inline]
     fn skip_while<const ALNUM: bool>(&mut self, mut pos: usize) -> usize {
         let text = self.text;
@@ -70,7 +70,7 @@ impl SimpleTokenStream<'_> {
                 if c.is_ascii() {
                     break;
                 }
-                if c.is_alphanumeric() != ALNUM {
+                if alnum_cache::is_alphanumeric(c) != ALNUM {
                     return pos;
                 }
                 pos += c.len_utf8();
@@ -258,13 +258,66 @@ mod classify {
     }
 }
 
+/// `char::is_alphanumeric` for non-ASCII chars, memoized for the Basic Multilingual
+/// Plane.
+///
+/// `char::is_alphanumeric` searches two Unicode tables; for common punctuation such as
+/// `’` or `—` that costs tens of nanoseconds per char, more than the rest of the
+/// tokenizer per token. This cache stores the answer as one bit per code point
+/// U+0000..=U+FFFF (8 KiB), filled lazily 64 code points at a time *by calling
+/// `char::is_alphanumeric`*, so it returns exactly what the standard library linked into
+/// this binary returns. Chars above U+FFFF call `char::is_alphanumeric` directly.
+///
+/// Concurrency: filling is idempotent (a pure function of the chunk), so two threads
+/// filling the same chunk store the same value. A chunk's bits are stored before its
+/// `FILLED` flag is set with `Release`; a reader that sees the flag with `Acquire` sees
+/// the bits.
+mod alnum_cache {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const CHUNKS: usize = 0x1_0000 / 64;
+    static BITS: [AtomicU64; CHUNKS] = [const { AtomicU64::new(0) }; CHUNKS];
+    static FILLED: [AtomicU64; CHUNKS / 64] = [const { AtomicU64::new(0) }; CHUNKS / 64];
+
+    #[inline]
+    pub(super) fn is_alphanumeric(c: char) -> bool {
+        let code = c as u32;
+        if code >= 0x1_0000 {
+            return c.is_alphanumeric();
+        }
+        let chunk = (code / 64) as usize;
+        let filled = (FILLED[chunk / 64].load(Ordering::Acquire) >> (chunk % 64)) & 1 != 0;
+        let bits = if filled {
+            BITS[chunk].load(Ordering::Relaxed)
+        } else {
+            fill(chunk)
+        };
+        (bits >> (code % 64)) & 1 != 0
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill(chunk: usize) -> u64 {
+        let mut bits = 0u64;
+        for i in 0..64u32 {
+            // Surrogates (U+D800..=U+DFFF) are not chars; they are never looked up.
+            if char::from_u32(chunk as u32 * 64 + i).is_some_and(char::is_alphanumeric) {
+                bits |= 1 << i;
+            }
+        }
+        BITS[chunk].store(bits, Ordering::Relaxed);
+        FILLED[chunk / 64].fetch_or(1 << (chunk % 64), Ordering::Release);
+        bits
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::str::CharIndices;
 
     use proptest::prelude::*;
 
-    use super::classify;
+    use super::{alnum_cache, classify};
     use crate::tokenizer::tests::assert_token;
     use crate::tokenizer::{SimpleTokenizer, TextAnalyzer, Token, TokenStream, Tokenizer};
 
@@ -435,6 +488,39 @@ mod tests {
     fn check_kernels(block: &[u8; 64]) {
         let expected = classify::classify_scalar(block);
         assert_eq!(classify::classify(block), expected, "{block:?}");
+    }
+
+    #[test]
+    fn test_alnum_cache_matches_std_for_every_char() {
+        // Run twice: the first pass fills the cache, the second reads it.
+        for _ in 0..2 {
+            for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
+                assert_eq!(
+                    alnum_cache::is_alphanumeric(c),
+                    c.is_alphanumeric(),
+                    "{c:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_alnum_cache_concurrent_fill() {
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    // Different threads walk the planes in different orders.
+                    for code in (0..0x1_0000u32).map(|i| (i * 7919 + t * 4099) % 0x1_0000) {
+                        if let Some(c) = char::from_u32(code) {
+                            assert_eq!(alnum_cache::is_alphanumeric(c), c.is_alphanumeric());
+                        }
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
     }
 
     /// Every char up to U+FFFF and a sample above, alone and between ASCII letters.
