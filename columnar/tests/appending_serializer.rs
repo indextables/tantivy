@@ -683,6 +683,7 @@ fn bomb_directory(first_block: Vec<u8>) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "zstd-compression")]
 fn compressed_block(frame: &[u8]) -> Vec<u8> {
     let mut block = (frame.len() as u32 + 1).to_le_bytes().to_vec();
     block.push(1);
@@ -694,6 +695,7 @@ fn compressed_block(frame: &[u8]) -> Vec<u8> {
 fn impossible_base_blocks_are_refused_before_allocation() {
     let mut huge_count = vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x20, 0, 1, 2];
     huge_count.splice(0..0, [10u8, 0, 0, 0, 0]);
+    #[allow(unused_mut)]
     let mut cases = vec![(bomb_directory(huge_count), io::ErrorKind::InvalidData)];
     #[cfg(feature = "zstd-compression")]
     {

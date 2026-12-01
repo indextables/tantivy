@@ -96,9 +96,9 @@ enum State {
 ///   the bytes left to encode it;
 /// - the rebuilt key, at the block's decoded length, which bounds every key it holds;
 /// - for the first compressed block, the zstd decompression context, at
-///   [`decompression_context_num_bytes`](Self::decompression_context_num_bytes). The context
-///   lives in a buffer the stream allocates, so zstd allocates nothing itself; it decodes
-///   frames in one shot, and refuses legacy frames, which would need a context of their own.
+///   [`decompression_context_num_bytes`](Self::decompression_context_num_bytes). The context lives
+///   in a buffer the stream allocates, so zstd allocates nothing itself; it decodes frames in one
+///   shot, and refuses legacy frames, which would need a context of their own.
 ///
 /// Buffers are reused from block to block, so the stream holds one block's decoded state
 /// at a time; its reservation grows to cover the largest block decoded so far and is released

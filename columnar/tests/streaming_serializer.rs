@@ -64,7 +64,9 @@ fn oracle(name: &str, values: DictionaryValues<'_>, keys: &[u32]) -> Vec<u8> {
         }
     }
     let mut bytes = Vec::new();
-    writer.serialize(keys.len() as u32, None, &mut bytes).unwrap();
+    writer
+        .serialize(keys.len() as u32, None, &mut bytes)
+        .unwrap();
     bytes
 }
 fn check_dictionary(values: DictionaryValues<'_>, keys: &[u32]) {
@@ -539,7 +541,12 @@ fn the_output_keeps_the_version_without_plain_columns() {
     let mut serializer =
         ColumnarSerializer::try_new(&mut bytes, Arc::new(Budget::default())).unwrap();
     serializer
-        .write_dictionary_column("a", DictionaryValues::Bytes(&[b"x", b"y"]), &&[1u32, 0][..], 2)
+        .write_dictionary_column(
+            "a",
+            DictionaryValues::Bytes(&[b"x", b"y"]),
+            &&[1u32, 0][..],
+            2,
+        )
         .unwrap();
     serializer
         .write_dictionary_column("a", DictionaryValues::Str(&["x", "y"]), &&[1u32, 0][..], 2)

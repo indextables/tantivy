@@ -20,7 +20,7 @@ use crate::directory::{
 use crate::index::SegmentComponent;
 use crate::query::{AllQuery, Query, RangeQuery};
 use crate::schema::{
-    FAST, Field, NumericOptions, STORED, STRING, Schema, SchemaBuilder, TextOptions,
+    Field, NumericOptions, Schema, SchemaBuilder, TextOptions, FAST, STORED, STRING,
 };
 use crate::{DocAddress, Index, IndexWriter, TantivyDocument, Term};
 

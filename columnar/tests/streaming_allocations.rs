@@ -277,7 +277,8 @@ fn measure(coverage: bool, f: impl FnOnce()) -> usize {
     assert_eq!(reserved, 0);
     assert!(
         !failed,
-        "allocation without prior reservation, reservation ceiling exceeded, or release before storage died"
+        "allocation without prior reservation, reservation ceiling exceeded, or release before \
+         storage died"
     );
     peak
 }

@@ -1,5 +1,6 @@
-//! Shared by the directory stream and appending serializer tests: an instrumented allocator, a recording `ScratchBudget`, and
-//! helpers that take columnar files apart and describe their columns.
+//! Shared by the directory stream and appending serializer tests: an instrumented allocator, a
+//! recording `ScratchBudget`, and helpers that take columnar files apart and describe their
+//! columns.
 #![allow(dead_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};

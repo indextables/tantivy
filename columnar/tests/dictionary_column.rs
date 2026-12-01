@@ -454,7 +454,9 @@ fn cost_of_dictionary_column(num_rows: usize) -> (usize, usize) {
         writer
             .record_dictionary_column("color", ColumnType::Str, &values, ords)
             .unwrap();
-        writer.serialize(num_rows as u32, None, &mut io::sink()).unwrap();
+        writer
+            .serialize(num_rows as u32, None, &mut io::sink())
+            .unwrap();
     });
     (peak, reads.load(Ordering::Relaxed))
 }
@@ -466,7 +468,9 @@ fn peak_bytes_row_by_row(num_rows: usize) -> usize {
     let mut writer = ColumnarWriter::default();
     peak_bytes_of(|| {
         column("color", ColumnType::Str, &values, &ords).record(&mut writer);
-        writer.serialize(num_rows as u32, None, &mut io::sink()).unwrap();
+        writer
+            .serialize(num_rows as u32, None, &mut io::sink())
+            .unwrap();
     })
 }
 
