@@ -4,6 +4,8 @@ use std::ops::Range;
 
 #[cfg(all(test, feature = "quickwit"))]
 mod automaton_bitset_tests;
+#[cfg(all(test, feature = "quickwit"))]
+mod warm_term_info_range_tests;
 
 use common::json_path_writer::JSON_END_OF_PATH;
 use common::{BinarySerializable, ByteCount};
@@ -522,9 +524,27 @@ impl InvertedIndexReader {
 
         let last_terminfo = term_info.last().unwrap_or_else(|| first_terminfo.clone());
 
-        let postings_range = first_terminfo.postings_range.start..last_terminfo.postings_range.end;
-        let positions_range =
-            first_terminfo.positions_range.start..last_terminfo.positions_range.end;
+        self.warm_postings_term_info_range(&first_terminfo, &last_terminfo, with_positions)
+            .await?;
+        Ok(true)
+    }
+
+    /// Warms the postings, and with `with_positions` the positions, of the contiguous run of
+    /// dictionary terms from the one `first` describes to the one `last` describes, both included:
+    /// one read of the postings file and one of the positions file, made together. These are the
+    /// reads [`Self::warm_postings_range`] makes once it has walked its range.
+    ///
+    /// For a caller that walks a term range itself through [`Self::terms`] (to keep the terms it
+    /// meets, for instance) and warms what it walked without walking it again.
+    /// This method is for an advanced usage only.
+    pub async fn warm_postings_term_info_range(
+        &self,
+        first: &TermInfo,
+        last: &TermInfo,
+        with_positions: bool,
+    ) -> io::Result<()> {
+        let postings_range = first.postings_range.start..last.postings_range.end;
+        let positions_range = first.positions_range.start..last.positions_range.end;
 
         let postings = self
             .postings_file_slice
@@ -537,7 +557,7 @@ impl InvertedIndexReader {
         } else {
             postings.await?;
         }
-        Ok(true)
+        Ok(())
     }
 
     async fn download_posting_ranges(
