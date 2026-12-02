@@ -588,14 +588,36 @@ impl InvertedIndexReader {
     where
         A::State: Clone,
     {
+        self.warm_postings_automaton_with_capacity(
+            automaton,
+            executor,
+            POSTING_RANGE_CHANNEL_CAPACITY,
+        )
+        .await
+    }
+
+    /// [`Self::warm_postings_automaton`] with a descriptor channel of `capacity` (FORK-39): the
+    /// public method passes [`POSTING_RANGE_CHANNEL_CAPACITY`]; tests pass one.
+    pub(crate) async fn warm_postings_automaton_with_capacity<
+        A: Automaton + Clone + Send + 'static,
+        E: FnOnce(Box<dyn FnOnce() -> io::Result<()> + Send>) -> F,
+        F: std::future::Future<Output = io::Result<()>>,
+    >(
+        &self,
+        automaton: A,
+        executor: E,
+        capacity: usize,
+    ) -> io::Result<bool>
+    where
+        A::State: Clone,
+    {
         // We build a first iterator to download everything. Simply calling the function already
         // download everything we need from the sstable, but doesn't start iterating over it.
         let _term_info_iter = self
             .get_term_range_async(.., automaton.clone(), None, MERGE_HOLES_UNDER_BYTES)
             .await?;
 
-        let (sender, posting_ranges_to_load_stream) =
-            posting_range_channel(POSTING_RANGE_CHANNEL_CAPACITY);
+        let (sender, posting_ranges_to_load_stream) = posting_range_channel(capacity);
         let termdict = self.termdict.clone();
         let cpu_bound_task = move || {
             // then we build a 2nd iterator, this one with no holes, so we don't go through blocks
@@ -772,18 +794,14 @@ impl InvertedIndexReader {
 /// on its own; dropping the receiver wakes a waiting sender, which then fails.
 #[cfg(all(test, feature = "quickwit"))]
 mod descriptor_channel_tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use super::*;
-
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::task::{Poll, Waker};
+    use std::time::Duration;
 
     use common::HasLen;
 
+    use super::*;
     use crate::postings::TermInfo;
     use crate::schema::IndexRecordOption;
     use crate::termdict::{TermDictionary, TermDictionaryBuilder};
@@ -870,7 +888,9 @@ mod descriptor_channel_tests {
                     postings_range: offset..offset + len,
                     positions_range: 0..0,
                 };
-                builder.insert(format!("k{i:05}{suffix}").as_bytes(), &info).unwrap();
+                builder
+                    .insert(format!("k{i:05}{suffix}").as_bytes(), &info)
+                    .unwrap();
                 offset += len;
             }
         }
@@ -880,8 +900,13 @@ mod descriptor_channel_tests {
             gate,
             reads,
         }));
-        InvertedIndexReader::new(termdict, postings, FileSlice::empty(), IndexRecordOption::Basic)
-            .unwrap()
+        InvertedIndexReader::new(
+            termdict,
+            postings,
+            FileSlice::empty(),
+            IndexRecordOption::Basic,
+        )
+        .unwrap()
     }
 
     /// Matches the keys that end in `a`.
@@ -910,15 +935,27 @@ mod descriptor_channel_tests {
     /// An executor over a one-worker pool whose tasks carry a claim guard: the worker claims a
     /// task (pending to claimed) before running it and skips it when its result is no longer
     /// wanted, as quickwit's search pool does (FORK-37).
+    /// `released` turns true when the task's guard is released: its closure has ended, or the
+    /// worker skipped it.
     fn one_worker_executor(
         pool: Arc<rayon::ThreadPool>,
+        released: Arc<std::sync::atomic::AtomicBool>,
     ) -> impl FnOnce(
         Box<dyn FnOnce() -> io::Result<()> + Send>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send>> {
+    )
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send>> {
+        struct Released(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Released {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
         move |task| {
+            let released = Released(released);
             let guard = Arc::new(std::sync::atomic::AtomicU8::new(PENDING));
             let (tx, rx) = futures::channel::oneshot::channel();
             pool.spawn(move || {
+                let _released = released;
                 if tx.is_canceled() {
                     return;
                 }
@@ -930,7 +967,10 @@ mod descriptor_channel_tests {
                 }
                 let _ = tx.send(task());
             });
-            Box::pin(async move { rx.await.map_err(|_| io::Error::other("the task was skipped"))? })
+            Box::pin(async move {
+                rx.await
+                    .map_err(|_| io::Error::other("the task was skipped"))?
+            })
         }
     }
 
@@ -962,14 +1002,22 @@ mod descriptor_channel_tests {
         let gate = Arc::new(Gate::default());
         let reads = Arc::new(AtomicUsize::new(0));
         let reader = spread_index(gate.clone(), reads.clone());
-        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
-        let executor = one_worker_executor(pool.clone());
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap(),
+        );
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let executor = one_worker_executor(pool.clone(), released.clone());
         let warm = std::thread::spawn(move || {
             futures::executor::block_on(
-                reader.warm_postings_automaton(EndsInA, executor),
+                reader.warm_postings_automaton_with_capacity(EndsInA, executor, 1),
             )
         });
-        wait_for("the first held download", || reads.load(Ordering::SeqCst) >= 1);
+        wait_for("the first held download", || {
+            reads.load(Ordering::SeqCst) >= 1
+        });
         assert!(
             !worker_free(&pool, Duration::from_millis(300)),
             "the walk holds the sole worker, waiting on the full channel"
@@ -979,9 +1027,21 @@ mod descriptor_channel_tests {
             held <= 5,
             "only the downloads in flight have started: {held}"
         );
+        assert!(
+            !released.load(Ordering::SeqCst),
+            "the walk's guard is held while it waits"
+        );
         gate.open();
         assert!(warm.join().unwrap().unwrap(), "postings were found");
-        assert_eq!(reads.load(Ordering::SeqCst), TERMS, "every posting list was read");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            TERMS,
+            "every posting list was read"
+        );
+        assert!(
+            released.load(Ordering::SeqCst),
+            "the walk ended and released its guard"
+        );
         assert!(worker_free(&pool, Duration::from_secs(5)), "the walk ended");
     }
 
@@ -993,25 +1053,40 @@ mod descriptor_channel_tests {
         let gate = Arc::new(Gate::default());
         let reads = Arc::new(AtomicUsize::new(0));
         let reader = spread_index(gate, reads.clone());
-        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
-        let executor = one_worker_executor(pool.clone());
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap(),
+        );
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let executor = one_worker_executor(pool.clone(), released.clone());
         let (cancel_tx, cancel_rx) = futures::channel::oneshot::channel::<()>();
         let warm = std::thread::spawn(move || {
             futures::executor::block_on(async move {
                 let warm = std::pin::pin!(
-                    reader.warm_postings_automaton(EndsInA, executor)
+                    reader.warm_postings_automaton_with_capacity(EndsInA, executor, 1)
                 );
                 // Dropped here when the cancellation comes first.
                 let _ = futures::future::select(warm, cancel_rx).await;
             })
         });
-        wait_for("the first held download", || reads.load(Ordering::SeqCst) >= 1);
+        wait_for("the first held download", || {
+            reads.load(Ordering::SeqCst) >= 1
+        });
         assert!(
             !worker_free(&pool, Duration::from_millis(300)),
             "the walk holds the sole worker"
         );
+        assert!(
+            !released.load(Ordering::SeqCst),
+            "the blocked walk holds its guard"
+        );
         cancel_tx.send(()).unwrap();
         warm.join().unwrap();
+        wait_for("the blocked walk's guard released", || {
+            released.load(Ordering::SeqCst)
+        });
         assert!(
             worker_free(&pool, Duration::from_secs(5)),
             "the walk's closure ended once the warmup was dropped"
