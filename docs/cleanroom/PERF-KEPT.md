@@ -89,6 +89,32 @@ removed.
 Workstation evidence: tokenizer on non-ASCII text 5.7x faster, on English 0.82-0.88x
 (time ratio); NOISE end to end.
 
+## Merge memory
+
+FORK-46 builds the merged doc id map (`MergedDocIdMap`) once per merge: one
+`Option<DocId>` per source doc, as before, kept for the whole postings merge instead of
+per field. FORK-41 adds `segment_offsets`, one `Option<DocId>` (8 bytes) per source
+segment. It is allocated for every merge, shuffled (sorted-index) merges included, so it
+grows with merge fan-in. A merge memory reservation should count it.
+
+## Review fixes (round 1)
+
+- FORK-47: the per-doc loop sums a block's preceding term frequencies in a `u32`, the
+  block path counted in `u64`. A block whose last doc starts at 2^32 or later (for
+  example 64 docs at frequency 2^26 and one more) would have read different positions.
+  The block path is now taken only when every doc start fits in a `u32`; otherwise the
+  block goes per doc with the per-doc loop's own arithmetic.
+- SIMD-1: the columnar merge now decodes bitpacked columns with
+  `BitUnpacker::get_range`, whose `usize` bit cursor reached 2^32 after the last value
+  of a 512 MiB payload and panicked on 32-bit targets with overflow checks. The cursor
+  is a `u64` (checked on `i686-unknown-linux-gnu`).
+- SIMD-1: the default `Iterable::try_for_each_block` staged `[T; 1024]` on the stack for
+  any `T`. It now stages only when that takes at most 16 KiB and hands larger values out
+  one at a time.
+- Digest test: merge-time filters were looked up by the doc at physical position 0,
+  which index sorting changes, so sorted cases could lose their filter on both
+  revisions. Filters are now keyed by committed segment id and checked.
+
 ## Excluded
 
 - SIMD-4 (`cleanroom/simd-4-block-max`).
