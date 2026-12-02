@@ -94,8 +94,10 @@ Workstation evidence: tokenizer on non-ASCII text 5.7x faster, on English 0.82-0
 FORK-46 builds the merged doc id map (`MergedDocIdMap`) once per merge: one
 `Option<DocId>` per source doc, as before, kept for the whole postings merge instead of
 per field. FORK-41 adds `segment_offsets`, one `Option<DocId>` (8 bytes) per source
-segment. It is allocated for every merge, shuffled (sorted-index) merges included, so it
-grows with merge fan-in. A merge memory reservation should count it.
+segment. Both are built with the first indexed field, so they are allocated for every
+merge with at least one indexed field, shuffled (sorted-index) merges included, and not
+for a merge of a schema without indexed fields (fast fields only). `segment_offsets`
+grows with merge fan-in; a merge memory reservation should count it.
 
 ## Review fixes (round 1)
 
@@ -108,6 +110,13 @@ grows with merge fan-in. A merge memory reservation should count it.
   `BitUnpacker::get_range`, whose `usize` bit cursor reached 2^32 after the last value
   of a 512 MiB payload and panicked on 32-bit targets with overflow checks. The cursor
   is a `u64` (checked on `i686-unknown-linux-gnu`).
+- SIMD-1, intentional divergence on 32-bit targets: with a bitpacked payload over
+  512 MiB, the base's scalar `BitUnpacker::get` wraps its `usize` bit offset (in release)
+  and reads the wrong value, for example the first value at row 2^26 of a 2^26 + 1 value
+  64-bit column. This branch's `get_range` reads the correct value, so its merges differ
+  from the base's in that case only. Restoring parity would mean reproducing a wrong
+  read, so it is not done; upstream should know this is a fix. 64-bit targets are
+  unaffected.
 - SIMD-1: the default `Iterable::try_for_each_block` staged `[T; 1024]` on the stack for
   any `T`. It now stages only when that takes at most 16 KiB and hands larger values out
   one at a time.
