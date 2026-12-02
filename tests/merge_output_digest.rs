@@ -18,7 +18,7 @@ use rand::prelude::*;
 use rand::rngs::StdRng;
 use tantivy::directory::RamDirectory;
 use tantivy::fastfield::{write_alive_bitset, AliveBitSet};
-use tantivy::index::SegmentComponent;
+use tantivy::index::{SegmentComponent, SegmentId};
 use tantivy::indexer::{merge_filtered_segments, NoMergePolicy};
 use tantivy::schema::{
     IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST, INDEXED, STORED, TEXT,
@@ -112,8 +112,9 @@ fn run_case(seed: u64, stats: &mut Stats) -> Vec<(SegmentComponent, Vec<u8>)> {
 
     let num_segments = rng.random_range(1..=6);
     let mut next_id = 0u64;
-    // Per committed segment, keyed by its first doc id: an optional merge-time filter.
-    let mut filters: Vec<(u64, Option<u32>)> = Vec::new();
+    // Per committed segment: its id, the id of its first inserted doc (for a stable order)
+    // and an optional merge-time filter.
+    let mut committed: Vec<(SegmentId, u64, Option<u32>)> = Vec::new();
     for _ in 0..num_segments {
         let num_docs = match rng.random_range(0..6) {
             0 => 0,
@@ -142,7 +143,16 @@ fn run_case(seed: u64, stats: &mut Stats) -> Vec<(SegmentComponent, Vec<u8>)> {
             writer.add_document(doc).unwrap();
             next_id += 1;
         }
+        let ids_before = index.searchable_segment_ids().unwrap();
         writer.commit().unwrap();
+        let new_ids: Vec<SegmentId> = index
+            .searchable_segment_ids()
+            .unwrap()
+            .into_iter()
+            .filter(|id| !ids_before.contains(id))
+            .collect();
+        assert_eq!(new_ids.len(), 1, "one commit of {num_docs} docs makes one segment");
+        let segment_id = new_ids[0];
         if rng.random_bool(0.35) {
             let modulo = rng.random_range(1..5u64);
             for doc_id in (first_id..next_id).filter(|doc_id| doc_id % modulo == 0) {
@@ -153,7 +163,7 @@ fn run_case(seed: u64, stats: &mut Stats) -> Vec<(SegmentComponent, Vec<u8>)> {
         }
         // Merge-time filter; modulo 1 leaves the segment empty in the merge.
         let filter = rng.random_bool(0.25).then(|| rng.random_range(1..5u32));
-        filters.push((first_id, filter));
+        committed.push((segment_id, first_id, filter));
     }
     writer.wait_merging_threads().unwrap();
 
@@ -161,26 +171,29 @@ fn run_case(seed: u64, stats: &mut Stats) -> Vec<(SegmentComponent, Vec<u8>)> {
     if segments.is_empty() {
         return Vec::new();
     }
-    // Order segments by their first doc id, so the case is independent of segment uuids.
-    let first_id_of = |segment: &tantivy::Segment| -> u64 {
-        let reader = tantivy::SegmentReader::open(segment).unwrap();
-        let doc: TantivyDocument = reader.get_store_reader(0).unwrap().get(0).unwrap();
-        use tantivy::schema::Value;
-        doc.get_first(id_field).unwrap().as_u64().unwrap()
+    // Every searchable segment was committed above (a segment whose docs were all deleted
+    // is gone). Look segments up by id: with index sorting, physical doc 0 is not the
+    // first inserted doc.
+    let committed_of = |segment: &tantivy::Segment| -> (u64, Option<u32>) {
+        let &(_, first_id, filter) = committed
+            .iter()
+            .find(|(id, _, _)| *id == segment.id())
+            .expect("every searchable segment was committed by this case");
+        (first_id, filter)
     };
-    segments.sort_by_cached_key(first_id_of);
+    // Order segments by their first inserted doc id, so the case is independent of
+    // segment uuids.
+    segments.sort_by_cached_key(|segment| committed_of(segment).0);
     stats.with_writer_deletes += with_deletes as usize;
     stats.segments += segments.len();
     let mut with_filter = false;
     let mut with_empty = false;
-    let alive_bitsets = segments
+    let mut num_filtered = 0;
+    let alive_bitsets: Vec<Option<AliveBitSet>> = segments
         .iter()
         .map(|segment| {
-            let first_id = first_id_of(segment);
-            let filter = filters
-                .iter()
-                .find(|(id, _)| *id == first_id)
-                .and_then(|(_, filter)| *filter)?;
+            let filter = committed_of(segment).1?;
+            num_filtered += 1;
             let max_doc = segment.meta().max_doc();
             with_filter = true;
             with_empty |= filter == 1;
@@ -195,6 +208,25 @@ fn run_case(seed: u64, stats: &mut Stats) -> Vec<(SegmentComponent, Vec<u8>)> {
             )))
         })
         .collect();
+    // Each surviving segment received the filter requested for it.
+    let num_requested = segments
+        .iter()
+        .filter(|segment| committed_of(segment).1.is_some())
+        .count();
+    assert_eq!(num_filtered, num_requested);
+    assert_eq!(
+        alive_bitsets.iter().filter(|bitset| bitset.is_some()).count(),
+        num_requested
+    );
+    for (segment, bitset) in segments.iter().zip(&alive_bitsets) {
+        let requested = committed_of(segment).1;
+        assert_eq!(bitset.is_some(), requested.is_some());
+        if let (Some(bitset), Some(filter)) = (bitset, requested) {
+            let max_doc = segment.meta().max_doc();
+            let expected_alive = (0..max_doc).filter(|doc| doc % filter != 0).count();
+            assert_eq!(bitset.num_alive_docs(), expected_alive);
+        }
+    }
     stats.with_filter += with_filter as usize;
     stats.with_empty_segment_in_merge += with_empty as usize;
 
