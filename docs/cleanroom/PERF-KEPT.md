@@ -1,8 +1,9 @@
-# Kept performance changes (`cleanroom/perf-kept-274`)
+# Kept performance changes (`cleanroom/perf-kept-a95`)
 
-Branch `cleanroom/perf-kept-274`: the commits of `cleanroom/perf-kept` (built on
-`be559806b`) cherry-picked onto `274fed2c`, the head of `cleanroom/upstream-main-rebase`
-that the cleanroom's Slice 59 pins. It
+Branch `cleanroom/perf-kept-a95`: the commits of `cleanroom/perf-kept` (built on
+`be559806b`), cherry-picked through `cleanroom/perf-kept-274` (on `274fed2c`) onto
+`a957161b`, the head of `cleanroom/upstream-main-rebase` that the cleanroom's Slice 59
+pins. It
 carries the tantivy performance changes that were verified on the owner's workstation
 with paired, interleaved, pinned A/B runs, and nothing else. Cloud timings were not
 used as evidence.
