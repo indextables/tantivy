@@ -861,19 +861,20 @@ fn write_offset_postings<W: std::io::Write>(
         );
         if !has_term_freq {
             field_serializer.write_docs_with_offset_and_positions(docs, offset, None, &[]);
-        } else if block_cursor.freqs().len() < num_docs {
-            // Malformed block: per doc, through the same accessors as the per-doc loop.
+        } else if block_cursor.freqs().len() < num_docs
+            || (with_positions && !doc_starts_fit_in_u32(&block_cursor.freqs()[..num_docs]))
+        {
+            // Malformed block, or a block whose doc start offsets do not all fit in a
+            // `u32`: per doc, through the same accessors and the same offset arithmetic
+            // as the per-doc loop.
             let position_offset = block_cursor.position_offset();
             for (idx, &doc) in docs.iter().enumerate() {
                 let term_freq = block_cursor.freq(idx);
                 positions_buffer.clear();
                 if let Some(position_reader) = position_reader.as_deref_mut() {
                     if with_positions {
-                        let read_offset = position_offset
-                            + block_cursor.freqs()[..idx]
-                                .iter()
-                                .map(|&tf| tf as u64)
-                                .sum::<u64>();
+                        let read_offset =
+                            per_doc_read_offset(position_offset, block_cursor.freqs(), idx);
                         positions_buffer.resize(term_freq as usize, 0u32);
                         position_reader.read(read_offset, positions_buffer);
                     }
@@ -906,6 +907,31 @@ fn write_offset_postings<W: std::io::Write>(
         }
         block_cursor.advance();
     }
+}
+
+/// Whether the start offset of every doc of a block, `sum(freqs[..i])` relative to the
+/// block's `position_offset`, fits in a `u32`.
+///
+/// The per-doc loop ([`SegmentPostings::append_positions_with_offset`]) sums those
+/// frequencies in a `u32` and widens the sum afterwards, while the block path counts in
+/// `u64`. The two read the same positions only when no doc start overflows a `u32`, so the
+/// block path is taken only then. The prefixes grow with `i`, so only the last doc's start
+/// needs checking.
+fn doc_starts_fit_in_u32(freqs: &[u32]) -> bool {
+    let Some((_, preceding)) = freqs.split_last() else {
+        return true;
+    };
+    preceding
+        .iter()
+        .try_fold(0u32, |sum, &tf| sum.checked_add(tf))
+        .is_some()
+}
+
+/// Read offset of doc `idx`'s positions, computed exactly as
+/// [`SegmentPostings::append_positions_with_offset`] computes it: the preceding
+/// frequencies summed in a `u32`, then widened.
+fn per_doc_read_offset(position_offset: u64, freqs: &[u32], idx: usize) -> u64 {
+    position_offset + (freqs[..idx].iter().cloned().sum::<u32>() as u64)
 }
 
 /// Writes one decoded block of a field with positions: its docs and freqs, and the
@@ -1869,6 +1895,71 @@ mod positions_block_tests {
         ) {
             prop_assume!(segments.iter().any(|segment| !segment.docs.is_empty()));
             check(&segments, sort);
+        }
+    }
+}
+
+#[cfg(test)]
+mod doc_start_overflow_tests {
+    use proptest::prelude::*;
+
+    use super::{doc_starts_fit_in_u32, per_doc_read_offset};
+
+    /// 64 docs at frequency 2^26 and one more: the last doc starts 2^32 positions into the
+    /// block. The per-doc loop sums in a `u32` (it would read at offset 0 within the block
+    /// where overflow wraps), the block path in `u64` (it would read at 2^32), so the
+    /// block must take the per-doc path.
+    #[test]
+    fn test_65_docs_with_last_start_at_2_pow_32_take_the_per_doc_path() {
+        let mut freqs = vec![1u32 << 26; 64];
+        freqs.push(1);
+        assert_eq!(freqs.len(), 65);
+        let start_u64: u64 = freqs[..64].iter().map(|&tf| tf as u64).sum();
+        assert_eq!(start_u64, 1u64 << 32);
+        let start_u32 = freqs[..64]
+            .iter()
+            .fold(0u32, |sum, &tf| sum.wrapping_add(tf));
+        assert_eq!(start_u32, 0);
+        assert!(!doc_starts_fit_in_u32(&freqs));
+        // The same 64 docs alone end at 2^32, but the last one starts at 63 * 2^26.
+        assert!(doc_starts_fit_in_u32(&freqs[..64]));
+    }
+
+    #[test]
+    fn test_doc_starts_fit_in_u32_edges() {
+        assert!(doc_starts_fit_in_u32(&[]));
+        assert!(doc_starts_fit_in_u32(&[u32::MAX]));
+        assert!(doc_starts_fit_in_u32(&[u32::MAX, u32::MAX]));
+        assert!(doc_starts_fit_in_u32(&[u32::MAX - 1, 1, 7]));
+        assert!(!doc_starts_fit_in_u32(&[u32::MAX, 1, 1]));
+        assert!(!doc_starts_fit_in_u32(&[u32::MAX - 1, 2, 0]));
+    }
+
+    proptest! {
+        /// Whenever the block path is taken, it reads every doc where the per-doc loop
+        /// does.
+        #[test]
+        fn proptest_block_offsets_match_per_doc_offsets(
+            freqs in prop::collection::vec(
+                prop_oneof![1u32..5, Just(1u32 << 26), Just(1u32 << 31), Just(u32::MAX)],
+                0..=128,
+            ),
+            position_offset in 0u64..(1 << 40),
+        ) {
+            let fits = doc_starts_fit_in_u32(&freqs);
+            let mut start = 0u64;
+            let mut all_starts_fit = true;
+            for (idx, &tf) in freqs.iter().enumerate() {
+                all_starts_fit &= start <= u32::MAX as u64;
+                if all_starts_fit {
+                    prop_assert_eq!(
+                        per_doc_read_offset(position_offset, &freqs, idx),
+                        position_offset + start
+                    );
+                }
+                start += tf as u64;
+            }
+            prop_assert_eq!(fits, all_starts_fit);
         }
     }
 }
