@@ -22,7 +22,9 @@ use tantivy::directory::{
 };
 use tantivy::indexer::{merge_filtered_segments, NoMergePolicy};
 use tantivy::schema::{IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST, TEXT};
-use tantivy::{doc, HasLen, Index, IndexSettings, IndexSortByField, Order, Segment};
+use tantivy::{
+    doc, HasLen, Index, IndexSettings, IndexSortByField, Order, Segment, TantivyDocument,
+};
 
 #[global_allocator]
 static GLOBAL: &PeakMemAlloc<std::alloc::System> = &INSTRUMENTED_SYSTEM;
@@ -225,6 +227,86 @@ fn build_index_with_record_option(
     }
 }
 
+/// `num_fields` indexed text fields with `record_option`, `tokens_per_field` tokens each
+/// from a vocabulary of `vocab_size`; optionally sorted by a `u64` key that interleaves docs
+/// across segments.
+///
+/// Many indexed fields over many docs: the merge's per-merge setup (the old-to-new doc id
+/// map, O(total docs)) is paid once, while per-field work is small.
+fn build_index_many_fields(
+    num_segments: usize,
+    docs_per_segment: usize,
+    num_fields: usize,
+    tokens_per_field: usize,
+    vocab_size: usize,
+    record_option: IndexRecordOption,
+    sorted: bool,
+) -> MergeScenario {
+    let mut schema_builder = Schema::builder();
+    let options = TextOptions::default().set_indexing_options(
+        TextFieldIndexing::default()
+            .set_tokenizer("default")
+            .set_index_option(record_option),
+    );
+    let fields: Vec<_> = (0..num_fields)
+        .map(|i| schema_builder.add_text_field(&format!("f{i}"), options.clone()))
+        .collect();
+    let sort = schema_builder.add_u64_field("sort", FAST);
+    let schema = schema_builder.build();
+    let settings = IndexSettings {
+        sort_by_field: sorted.then(|| IndexSortByField {
+            field: "sort".into(),
+            order: Order::Asc,
+        }),
+        ..Default::default()
+    };
+    let index = Index::builder()
+        .schema(schema)
+        .settings(settings)
+        .create_in_ram()
+        .unwrap();
+
+    let mut rng = StdRng::from_seed([7u8; 32]);
+    {
+        let mut writer = index.writer_with_num_threads(1, 256_000_000).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        for segment in 0..num_segments {
+            for row in 0..docs_per_segment {
+                let mut doc = TantivyDocument::default();
+                for &field in &fields {
+                    let tokens: Vec<String> = (0..tokens_per_field)
+                        .map(|_| format!("t{}", rng.random_range(0..vocab_size as u64)))
+                        .collect();
+                    doc.add_text(field, tokens.join(" "));
+                }
+                doc.add_u64(sort, (row * num_segments + segment) as u64);
+                writer.add_document(doc).unwrap();
+            }
+            writer.commit().unwrap();
+        }
+    }
+
+    let segments = index.searchable_segments().unwrap();
+    let settings = index.settings().clone();
+    let label = format!(
+        "{}{:?} fields={}, segments={}, docs/seg={}, tokens/field={}, vocab={}",
+        if sorted { "sorted " } else { "" },
+        record_option,
+        num_fields,
+        num_segments,
+        docs_per_segment,
+        tokens_per_field,
+        vocab_size
+    );
+
+    MergeScenario {
+        index,
+        segments,
+        settings,
+        label,
+    }
+}
+
 /// Like [`build_index`], sorted by a `u64` key that interleaves docs across segments.
 fn build_sorted_index(
     num_segments: usize,
@@ -313,6 +395,22 @@ fn bench_merge(runner: &mut BenchRunner, group_name: String, scenario: MergeScen
 fn main() {
     let mut runner = BenchRunner::new();
     runner.add_plugin(PeakMemAllocPlugin::new(GLOBAL));
+
+    // Many indexed fields: the merged doc id map is built once per merge, not per field.
+    // `MERGE_BENCH_MANY_FIELDS_ONLY=1` runs only these.
+    let many_fields_scenarios = vec![
+        build_index_many_fields(16, 100_000, 16, 1, 4, IndexRecordOption::Basic, false),
+        build_index_many_fields(16, 100_000, 32, 1, 4, IndexRecordOption::Basic, false),
+        build_index_many_fields(16, 100_000, 16, 1, 4, IndexRecordOption::WithFreqs, false),
+        build_index_many_fields(16, 100_000, 16, 1, 4, IndexRecordOption::Basic, true),
+    ];
+    for scenario in many_fields_scenarios {
+        let name = format!("merge_segments many_fields — {}", scenario.label);
+        bench_merge(&mut runner, name, scenario);
+    }
+    if std::env::var_os("MERGE_BENCH_MANY_FIELDS_ONLY").is_some() {
+        return;
+    }
 
     // Doc-only and freq-only fields: the block remap path of stacked merges.
     let remap_scenarios = vec![
