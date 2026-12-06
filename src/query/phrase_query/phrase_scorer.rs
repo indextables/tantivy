@@ -496,6 +496,17 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
         self.phrase_count
     }
 
+    /// The bytes of capacity of the buffers a position budget charges (test observation only).
+    #[cfg(test)]
+    pub(crate) fn position_buffers_capacity_bytes(&self) -> u64 {
+        ((self.left_positions.capacity()
+            + self.right_positions.capacity()
+            + self.positions_buffer.capacity())
+            * std::mem::size_of::<u32>()
+            + (self.left_slops.capacity() + self.slops_buffer.capacity())
+                * std::mem::size_of::<u8>()) as u64
+    }
+
     /// Whether a growth of a position buffer was refused by the position budget.
     #[inline]
     pub(crate) fn is_refused(&self) -> bool {

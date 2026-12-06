@@ -176,6 +176,19 @@ impl<TPostings: Postings> PhrasePrefixScorer<TPostings> {
         self.charges.is_refused()
     }
 
+    /// The bytes of capacity of the buffers a position budget charges, the leading phrase
+    /// scorer's included (test observation only).
+    #[cfg(test)]
+    pub(crate) fn position_buffers_capacity_bytes(&self) -> u64 {
+        let leading = match &self.phrase_scorer {
+            PhraseKind::SinglePrefix { positions, .. } => {
+                (positions.capacity() * std::mem::size_of::<u32>()) as u64
+            }
+            PhraseKind::MultiPrefix(scorer) => scorer.position_buffers_capacity_bytes(),
+        };
+        leading + (self.suffix_position_buffer.capacity() * std::mem::size_of::<u32>()) as u64
+    }
+
     /// Whether a suffix matches after the leading terms in the current document. False when a
     /// position buffer growth was refused (`self.is_refused()`).
     fn matches_prefix(&mut self) -> bool {

@@ -33,6 +33,8 @@ mod union;
 mod weight;
 
 #[cfg(test)]
+mod position_budget_oracle_tests;
+#[cfg(test)]
 mod seek_danger_tests;
 #[cfg(test)]
 mod vec_docset;
