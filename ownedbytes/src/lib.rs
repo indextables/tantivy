@@ -239,11 +239,35 @@ impl io::Read for OwnedBytes {
     }
 }
 
+impl io::BufRead for OwnedBytes {
+    /// Returns all the remaining bytes: an `OwnedBytes` is always fully buffered.
+    #[inline]
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        Ok(self.data)
+    }
+    #[inline]
+    fn consume(&mut self, amt: usize) {
+        self.advance(amt);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Read};
+    use std::io::{self, BufRead, Read};
 
     use super::OwnedBytes;
+
+    #[test]
+    fn test_owned_bytes_buf_read() {
+        let mut bytes = OwnedBytes::new(b"abcdef".as_ref());
+        assert_eq!(bytes.fill_buf().unwrap(), b"abcdef");
+        bytes.consume(2);
+        assert_eq!(bytes.fill_buf().unwrap(), b"cdef");
+        let mut rest = Vec::new();
+        bytes.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"cdef");
+        assert!(bytes.fill_buf().unwrap().is_empty());
+    }
 
     #[test]
     fn test_owned_bytes_debug() {

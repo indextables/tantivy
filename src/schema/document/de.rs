@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::io;
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::marker::PhantomData;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
@@ -18,11 +18,11 @@ use std::sync::Arc;
 use columnar::MonotonicallyMappableToU128;
 use common::{u64_to_f64, BinarySerializable, DateTime, VInt};
 
-use super::se::BinaryObjectSerializer;
+use super::se::{BinaryObjectSerializer, BinaryValueSerializer};
 use super::{OwnedValue, Value};
 use crate::schema::document::type_codes;
 use crate::schema::{Facet, Field};
-use crate::store::DocStoreVersion;
+use crate::store::{DocStoreVersion, DOC_STORE_VERSION};
 use crate::tokenizer::PreTokenizedString;
 
 #[derive(Debug, thiserror::Error, Clone)]
@@ -83,6 +83,38 @@ pub trait DocumentDeserializer<'de> {
 
     /// Attempts to deserialize the next field in the document.
     fn next_field<V: ValueDeserialize>(&mut self) -> Result<Option<(Field, V)>, DeserializeError>;
+
+    /// Attempts to read the next field in the document, deserializing its value as `V` when
+    /// `keep` returns true for the field and skipping the value otherwise.
+    ///
+    /// Returns `Ok(None)` once every field has been read, and `Some((field, None))` for a
+    /// field whose value was skipped. This lets a caller that wants only some fields avoid
+    /// materializing the others: the binary document deserializer steps over a skipped value
+    /// without decoding it (see [`ValueDeserializer::skip`]).
+    ///
+    /// The provided implementation is correct for any deserializer but decodes every value:
+    /// it reads the value as an [`OwnedValue`] and, for a kept field, re-reads it as `V`.
+    /// Deserializers that can tell a field apart from its value should override it.
+    fn next_field_or_skip<V, F>(
+        &mut self,
+        keep: F,
+    ) -> Result<Option<(Field, Option<V>)>, DeserializeError>
+    where
+        V: ValueDeserialize,
+        F: FnOnce(Field) -> bool,
+    {
+        let Some((field, value)) = self.next_field::<OwnedValue>()? else {
+            return Ok(None);
+        };
+        if !keep(field) {
+            return Ok(Some((field, None)));
+        }
+        let mut bytes = Vec::new();
+        BinaryValueSerializer::new(&mut bytes).serialize_value((&value).as_value())?;
+        let mut reader: &[u8] = &bytes;
+        let deserializer = BinaryValueDeserializer::from_reader(&mut reader, DOC_STORE_VERSION)?;
+        Ok(Some((field, Some(V::deserialize(deserializer)?))))
+    }
 }
 
 /// The core trait for deserializing values.
@@ -132,6 +164,86 @@ pub trait ValueDeserializer<'de> {
     /// Attempts to deserialize the value using a given visitor.
     fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, DeserializeError>
     where V: ValueVisitor;
+
+    /// Consumes the value without producing it.
+    ///
+    /// The provided implementation deserializes the value and drops it. A deserializer that
+    /// can step over a value's encoding should override it so that skipping a value does not
+    /// allocate in proportion to it.
+    fn skip(self) -> Result<(), DeserializeError>
+    where Self: Sized {
+        self.deserialize_any(IgnoredValueVisitor)
+    }
+}
+
+/// A value that is skipped rather than deserialized, like serde's `IgnoredAny`.
+///
+/// Deserializing it calls [`ValueDeserializer::skip`], so it can stand for an array element,
+/// an object member or a document field whose value is not needed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IgnoredValue;
+
+impl ValueDeserialize for IgnoredValue {
+    #[inline]
+    fn deserialize<'de, D>(deserializer: D) -> Result<Self, DeserializeError>
+    where D: ValueDeserializer<'de> {
+        deserializer.skip()?;
+        Ok(IgnoredValue)
+    }
+}
+
+/// Accepts and drops any value: the provided [`ValueDeserializer::skip`].
+struct IgnoredValueVisitor;
+
+impl ValueVisitor for IgnoredValueVisitor {
+    type Value = ();
+
+    fn visit_null(&self) -> Result<(), DeserializeError> {
+        Ok(())
+    }
+    fn visit_str(&self, _val: &str) -> Result<(), DeserializeError> {
+        Ok(())
+    }
+    fn visit_string(&self, _val: String) -> Result<(), DeserializeError> {
+        Ok(())
+    }
+    fn visit_u64(&self, _val: u64) -> Result<(), DeserializeError> {
+        Ok(())
+    }
+    fn visit_i64(&self, _val: i64) -> Result<(), DeserializeError> {
+        Ok(())
+    }
+    fn visit_f64(&self, _val: f64) -> Result<(), DeserializeError> {
+        Ok(())
+    }
+    fn visit_bool(&self, _val: bool) -> Result<(), DeserializeError> {
+        Ok(())
+    }
+    fn visit_datetime(&self, _val: DateTime) -> Result<(), DeserializeError> {
+        Ok(())
+    }
+    fn visit_ip_address(&self, _val: Ipv6Addr) -> Result<(), DeserializeError> {
+        Ok(())
+    }
+    fn visit_facet(&self, _val: Facet) -> Result<(), DeserializeError> {
+        Ok(())
+    }
+    fn visit_bytes(&self, _val: Vec<u8>) -> Result<(), DeserializeError> {
+        Ok(())
+    }
+    fn visit_pre_tokenized_string(&self, _val: PreTokenizedString) -> Result<(), DeserializeError> {
+        Ok(())
+    }
+    fn visit_array<'de, A>(&self, mut access: A) -> Result<(), DeserializeError>
+    where A: ArrayAccess<'de> {
+        while access.next_element::<IgnoredValue>()?.is_some() {}
+        Ok(())
+    }
+    fn visit_object<'de, A>(&self, mut access: A) -> Result<(), DeserializeError>
+    where A: ObjectAccess<'de> {
+        while access.next_entry::<IgnoredValue>()?.is_some() {}
+        Ok(())
+    }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -181,6 +293,17 @@ pub trait ValueVisitor {
     /// Called when the deserializer visits a string value.
     fn visit_null(&self) -> Result<Self::Value, DeserializeError> {
         Err(DeserializeError::UnsupportedType(ValueType::Null))
+    }
+
+    #[inline]
+    /// Called when the deserializer visits a string value it can lend rather than hand over.
+    ///
+    /// The string is only borrowed for the duration of the call. The provided implementation
+    /// passes an owned copy to [`ValueVisitor::visit_string`], so a visitor that implements only
+    /// `visit_string` sees every string; a visitor that can work from a borrowed string
+    /// implements this method to avoid allocating one.
+    fn visit_str(&self, val: &str) -> Result<Self::Value, DeserializeError> {
+        self.visit_string(val.to_owned())
     }
 
     #[inline]
@@ -300,7 +423,7 @@ pub struct BinaryDocumentDeserializer<'de, R> {
 }
 
 impl<'de, R> BinaryDocumentDeserializer<'de, R>
-where R: Read
+where R: BufRead
 {
     /// Attempts to create a new document deserializer from a given reader.
     pub(crate) fn from_reader(
@@ -325,7 +448,7 @@ where R: Read
 }
 
 impl<'de, R> DocumentDeserializer<'de> for BinaryDocumentDeserializer<'de, R>
-where R: Read
+where R: BufRead
 {
     #[inline]
     fn size_hint(&self) -> usize {
@@ -346,6 +469,50 @@ where R: Read
 
         Ok(Some((field, value)))
     }
+
+    fn next_field_or_skip<V, F>(
+        &mut self,
+        keep: F,
+    ) -> Result<Option<(Field, Option<V>)>, DeserializeError>
+    where
+        V: ValueDeserialize,
+        F: FnOnce(Field) -> bool,
+    {
+        if self.is_complete() {
+            return Ok(None);
+        }
+
+        let field = Field::deserialize(self.reader).map_err(DeserializeError::from)?;
+        let deserializer =
+            BinaryValueDeserializer::from_reader(self.reader, self.doc_store_version)?;
+        let value = if keep(field) {
+            Some(V::deserialize(deserializer)?)
+        } else {
+            deserializer.skip()?;
+            None
+        };
+
+        self.position += 1;
+
+        Ok(Some((field, value)))
+    }
+}
+
+/// Advances `reader` past `len` bytes without copying them out.
+fn skip_bytes<R: BufRead>(reader: &mut R, mut len: u64) -> io::Result<()> {
+    while len > 0 {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "failed to skip a value: the data ends inside it",
+            ));
+        }
+        let step = len.min(available.len() as u64) as usize;
+        reader.consume(step);
+        len -= step as u64;
+    }
+    Ok(())
 }
 
 /// A single value deserializer that deserializes a value serialized with `BinarySerializable`.
@@ -357,7 +524,7 @@ pub struct BinaryValueDeserializer<'de, R> {
 }
 
 impl<'de, R> BinaryValueDeserializer<'de, R>
-where R: Read
+where R: BufRead
 {
     /// Attempts to create a new value deserializer from a given reader.
     fn from_reader(
@@ -424,7 +591,7 @@ where R: Read
 }
 
 impl<'de, R> ValueDeserializer<'de> for BinaryValueDeserializer<'de, R>
-where R: Read
+where R: BufRead
 {
     fn deserialize_null(self) -> Result<(), DeserializeError> {
         self.validate_type(ValueType::Null)?;
@@ -500,8 +667,23 @@ where R: Read
         match self.value_type {
             ValueType::Null => visitor.visit_null(),
             ValueType::String => {
-                let val = self.deserialize_string()?;
-                visitor.visit_string(val)
+                let len = <VInt as BinarySerializable>::deserialize(self.reader)?.val();
+                let available = self.reader.fill_buf()?;
+                if available.len() as u64 >= len {
+                    // The reader holds the whole string: lend it to the visitor.
+                    let len = len as usize;
+                    let val = std::str::from_utf8(&available[..len])
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                    let result = visitor.visit_str(val);
+                    self.reader.consume(len);
+                    result
+                } else {
+                    // The reader cannot lend the string in one piece: read it as
+                    // `<String as BinarySerializable>` does.
+                    let mut val = String::with_capacity(len as usize);
+                    self.reader.take(len).read_to_string(&mut val)?;
+                    visitor.visit_string(val)
+                }
             }
             ValueType::U64 => {
                 let val = self.deserialize_u64()?;
@@ -572,6 +754,48 @@ where R: Read
             }
         }
     }
+
+    /// Steps over the value's encoding without decoding it.
+    ///
+    /// Strings, facets, bytes and pre-tokenized strings are skipped by their length prefix,
+    /// and arrays and objects element by element, so nothing is allocated for the value. A
+    /// skipped value is checked only for its framing: the bytes of a skipped string are not
+    /// checked to be UTF-8, nor those of a pre-tokenized string to be valid JSON.
+    ///
+    /// A legacy (doc store version 1) JSON object value is stored as JSON text without a length
+    /// prefix, so its end is found by scanning the text; its strings, numbers and keys are not
+    /// decoded. The scan keeps one byte per level of nesting.
+    fn skip(self) -> Result<(), DeserializeError> {
+        match self.value_type {
+            ValueType::Null => Ok(()),
+            ValueType::String | ValueType::Facet | ValueType::Bytes | ValueType::PreTokStr => {
+                let len = <VInt as BinarySerializable>::deserialize(self.reader)?.val();
+                skip_bytes(self.reader, len).map_err(DeserializeError::from)
+            }
+            ValueType::U64 => self.deserialize_u64().map(drop),
+            ValueType::I64 => self.deserialize_i64().map(drop),
+            ValueType::F64 => self.deserialize_f64().map(drop),
+            ValueType::DateTime => self.deserialize_datetime().map(drop),
+            ValueType::IpAddr => self.deserialize_ip_address().map(drop),
+            ValueType::Bool => self.deserialize_bool().map(drop),
+            // An object is stored as an array of `[key, value, key, value, ...]`.
+            ValueType::Array | ValueType::Object => {
+                let len = <VInt as BinarySerializable>::deserialize(self.reader)?.val();
+                for _ in 0..len {
+                    BinaryValueDeserializer::from_reader(self.reader, self.doc_store_version)?
+                        .skip()?;
+                }
+                Ok(())
+            }
+            #[allow(deprecated)]
+            ValueType::JSONObject => {
+                let mut de = serde_json::Deserializer::from_reader(self.reader);
+                <serde::de::IgnoredAny as serde::Deserialize>::deserialize(&mut de)
+                    .map_err(|err| DeserializeError::Custom(err.to_string()))?;
+                Ok(())
+            }
+        }
+    }
 }
 
 /// A deserializer for an array of values serialized with `BinarySerializable`.
@@ -584,7 +808,7 @@ pub struct BinaryArrayDeserializer<'de, R> {
 }
 
 impl<'de, R> BinaryArrayDeserializer<'de, R>
-where R: Read
+where R: BufRead
 {
     /// Attempts to create a new array deserializer from a given reader.
     fn from_reader(
@@ -609,7 +833,7 @@ where R: Read
 }
 
 impl<'de, R> ArrayAccess<'de> for BinaryArrayDeserializer<'de, R>
-where R: Read
+where R: BufRead
 {
     #[inline]
     fn size_hint(&self) -> usize {
@@ -642,7 +866,7 @@ pub struct BinaryObjectDeserializer<'de, R> {
 }
 
 impl<'de, R> BinaryObjectDeserializer<'de, R>
-where R: Read
+where R: BufRead
 {
     /// Attempts to create a new object deserializer from a given reader.
     fn from_reader(
@@ -655,7 +879,7 @@ where R: Read
 }
 
 impl<'de, R> ObjectAccess<'de> for BinaryObjectDeserializer<'de, R>
-where R: Read
+where R: BufRead
 {
     #[inline]
     /// A indicator as to how many values are in the object.
@@ -1153,6 +1377,322 @@ mod tests {
         assert_eq!(
             value,
             OwnedValue::Object(expected_object.into_iter().collect())
+        );
+    }
+
+    // Skipping a value without decoding it, and borrowed strings.
+
+    fn every_kind_of_value() -> Vec<OwnedValue> {
+        let leaves = vec![
+            OwnedValue::Null,
+            OwnedValue::Str("hello, world".to_string()),
+            OwnedValue::U64(123),
+            OwnedValue::I64(-123),
+            OwnedValue::F64(123.5),
+            OwnedValue::Bool(true),
+            OwnedValue::Date(DateTime::from_timestamp_nanos(323456)),
+            OwnedValue::Facet(Facet::from_text("/hello/world").unwrap()),
+            OwnedValue::Bytes(vec![1, 2, 3, 4]),
+            OwnedValue::IpAddr(Ipv6Addr::from_u128(42)),
+            OwnedValue::PreTokStr(PreTokenizedString {
+                text: "hello, world".to_string(),
+                tokens: vec![Token::default(), Token::default()],
+            }),
+        ];
+        let mut values = leaves.clone();
+        values.push(OwnedValue::Array(vec![]));
+        values.push(OwnedValue::Array(leaves.clone()));
+        values.push(OwnedValue::Object(vec![]));
+        values.push(OwnedValue::Object(vec![
+            ("a".to_string(), OwnedValue::Array(leaves.clone())),
+            (
+                "b".to_string(),
+                OwnedValue::Object(vec![(
+                    "c".to_string(),
+                    OwnedValue::Array(vec![OwnedValue::Array(vec![OwnedValue::Str(
+                        "deep".to_string(),
+                    )])]),
+                )]),
+            ),
+        ]));
+        values
+    }
+
+    /// `bytes` followed by a u64 sentinel value.
+    fn with_sentinel(mut bytes: Vec<u8>) -> Vec<u8> {
+        bytes.extend(serialize_owned_value(
+            (&OwnedValue::U64(987_654)).as_value(),
+        ));
+        bytes
+    }
+
+    fn assert_skips_to_sentinel(bytes: Vec<u8>) {
+        let bytes = with_sentinel(bytes);
+        let mut reader: &[u8] = &bytes;
+        let deserializer =
+            BinaryValueDeserializer::from_reader(&mut reader, DOC_STORE_VERSION).unwrap();
+        deserializer.skip().expect("skip value");
+        let deserializer =
+            BinaryValueDeserializer::from_reader(&mut reader, DOC_STORE_VERSION).unwrap();
+        assert_eq!(deserializer.deserialize_u64().unwrap(), 987_654);
+        assert!(reader.is_empty());
+    }
+
+    #[test]
+    fn test_skip_every_value_type() {
+        for value in every_kind_of_value() {
+            assert_skips_to_sentinel(serialize_owned_value((&value).as_value()));
+        }
+    }
+
+    #[test]
+    fn test_skip_legacy_json_object() {
+        let data = vec![
+            8, 123, 34, 107, 101, 121, 97, 58, 34, 58, 34, 98, 108, 117, 98, 34, 44, 34, 118, 97,
+            108, 115, 34, 58, 123, 34, 104, 101, 121, 34, 58, 34, 104, 111, 34, 125, 125,
+        ];
+        assert_skips_to_sentinel(data);
+        // Escapes, numbers, literals and nesting in the JSON text.
+        #[expect(deprecated)]
+        let mut data = vec![type_codes::JSON_OBJ_CODE];
+        data.extend_from_slice(
+            br#"{"a\"}":[1,-2.5e3,true,false,null,{"b":["x\\",{}]}],"c":"\u00e9}"}"#,
+        );
+        assert_skips_to_sentinel(data);
+    }
+
+    #[test]
+    fn test_skip_truncated_value_is_an_error_not_an_allocation() {
+        // A string declaring a length far beyond the bytes present: skipping it must fail on
+        // the missing bytes rather than reserve the declared length.
+        let mut data = vec![type_codes::TEXT_CODE];
+        VInt(1 << 60).serialize(&mut data).unwrap();
+        data.extend_from_slice(b"abc");
+        let mut reader: &[u8] = &data;
+        let deserializer =
+            BinaryValueDeserializer::from_reader(&mut reader, DOC_STORE_VERSION).unwrap();
+        assert!(matches!(
+            deserializer.skip(),
+            Err(DeserializeError::CorruptedValue(err)) if err.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        // Same for an array declaring more elements than it holds.
+        let mut data = vec![type_codes::ARRAY_CODE];
+        VInt(1 << 60).serialize(&mut data).unwrap();
+        let mut reader: &[u8] = &data;
+        let deserializer =
+            BinaryValueDeserializer::from_reader(&mut reader, DOC_STORE_VERSION).unwrap();
+        assert!(deserializer.skip().is_err());
+        // And a legacy JSON object cut short.
+        #[expect(deprecated)]
+        let data = [type_codes::JSON_OBJ_CODE, b'{', b'"', b'a'];
+        let mut reader: &[u8] = &data;
+        let deserializer =
+            BinaryValueDeserializer::from_reader(&mut reader, DOC_STORE_VERSION).unwrap();
+        assert!(deserializer.skip().is_err());
+    }
+
+    #[test]
+    fn test_ignored_value_skips_nested_values() {
+        for value in every_kind_of_value() {
+            let bytes = with_sentinel(serialize_owned_value((&value).as_value()));
+            let mut reader: &[u8] = &bytes;
+            let deserializer =
+                BinaryValueDeserializer::from_reader(&mut reader, DOC_STORE_VERSION).unwrap();
+            IgnoredValue::deserialize(deserializer).unwrap();
+            let deserializer =
+                BinaryValueDeserializer::from_reader(&mut reader, DOC_STORE_VERSION).unwrap();
+            assert_eq!(deserializer.deserialize_u64().unwrap(), 987_654);
+        }
+    }
+
+    /// A document of `values`, field `i` holding `values[i]`.
+    fn serialize_doc(values: &[OwnedValue]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        VInt(values.len() as u64).serialize(&mut bytes).unwrap();
+        for (i, value) in values.iter().enumerate() {
+            Field::from_field_id(i as u32)
+                .serialize(&mut bytes)
+                .unwrap();
+            bytes.extend(serialize_owned_value(value.as_value()));
+        }
+        bytes
+    }
+
+    /// Keeps the field `KEEP` and skips every other one.
+    struct KeepOne<const KEEP: u32>(Vec<(Field, Option<OwnedValue>)>);
+
+    impl<const KEEP: u32> DocumentDeserialize for KeepOne<KEEP> {
+        fn deserialize<'de, D>(mut deserializer: D) -> Result<Self, DeserializeError>
+        where D: DocumentDeserializer<'de> {
+            let mut fields = Vec::new();
+            while let Some(entry) = deserializer
+                .next_field_or_skip::<OwnedValue, _>(|field| field.field_id() == KEEP)?
+            {
+                fields.push(entry);
+            }
+            Ok(Self(fields))
+        }
+    }
+
+    #[test]
+    fn test_next_field_or_skip() {
+        let values = every_kind_of_value();
+        let bytes = serialize_doc(&values);
+        for keep in [1u32, 12, 14] {
+            let mut reader: &[u8] = &bytes;
+            let deserializer =
+                BinaryDocumentDeserializer::from_reader(&mut reader, DOC_STORE_VERSION).unwrap();
+            let fields = match keep {
+                1 => KeepOne::<1>::deserialize(deserializer).unwrap().0,
+                12 => KeepOne::<12>::deserialize(deserializer).unwrap().0,
+                _ => KeepOne::<14>::deserialize(deserializer).unwrap().0,
+            };
+            assert!(reader.is_empty());
+            assert_eq!(fields.len(), values.len());
+            for (i, (field, value)) in fields.into_iter().enumerate() {
+                assert_eq!(field.field_id(), i as u32);
+                if i as u32 == keep {
+                    assert_eq!(value.as_ref(), Some(&values[i]));
+                } else {
+                    assert!(value.is_none());
+                }
+            }
+        }
+    }
+
+    /// A document deserializer that only provides `next_field`, to exercise the provided
+    /// `next_field_or_skip`.
+    struct NextFieldOnly<'de, R>(BinaryDocumentDeserializer<'de, R>);
+
+    impl<'de, R: io::BufRead> DocumentDeserializer<'de> for NextFieldOnly<'de, R> {
+        fn size_hint(&self) -> usize {
+            self.0.size_hint()
+        }
+        fn next_field<V: ValueDeserialize>(
+            &mut self,
+        ) -> Result<Option<(Field, V)>, DeserializeError> {
+            self.0.next_field()
+        }
+    }
+
+    #[test]
+    fn test_next_field_or_skip_provided_method() {
+        let values = every_kind_of_value();
+        let bytes = serialize_doc(&values);
+        let mut reader: &[u8] = &bytes;
+        let deserializer = NextFieldOnly(
+            BinaryDocumentDeserializer::from_reader(&mut reader, DOC_STORE_VERSION).unwrap(),
+        );
+        let fields = KeepOne::<14>::deserialize(deserializer).unwrap().0;
+        assert_eq!(fields.len(), values.len());
+        for (i, (_, value)) in fields.into_iter().enumerate() {
+            if i == 14 {
+                assert_eq!(value.as_ref(), Some(&values[14]));
+            } else {
+                assert!(value.is_none());
+            }
+        }
+    }
+
+    /// Collects strings through `visit_str` only; an owned string is an error.
+    #[derive(Default)]
+    struct BorrowedStrings(std::cell::RefCell<Vec<String>>);
+
+    impl ValueVisitor for &BorrowedStrings {
+        type Value = ();
+        fn visit_str(&self, val: &str) -> Result<(), DeserializeError> {
+            self.0.borrow_mut().push(val.to_string());
+            Ok(())
+        }
+        fn visit_string(&self, _val: String) -> Result<(), DeserializeError> {
+            Err(DeserializeError::custom("an owned string was handed over"))
+        }
+        fn visit_array<'de, A>(&self, mut access: A) -> Result<(), DeserializeError>
+        where A: ArrayAccess<'de> {
+            while access.next_element::<BorrowedStringsValue>()?.is_some() {}
+            Ok(())
+        }
+    }
+
+    thread_local! {
+        static BORROWED: BorrowedStrings = BorrowedStrings::default();
+    }
+
+    struct BorrowedStringsValue;
+
+    impl ValueDeserialize for BorrowedStringsValue {
+        fn deserialize<'de, D>(deserializer: D) -> Result<Self, DeserializeError>
+        where D: ValueDeserializer<'de> {
+            BORROWED.with(|b| deserializer.deserialize_any(b))?;
+            Ok(Self)
+        }
+    }
+
+    #[test]
+    fn test_visit_str_borrows_strings() {
+        let value = OwnedValue::Array(vec![
+            OwnedValue::Str("one".to_string()),
+            OwnedValue::Array(vec![OwnedValue::Str("two".to_string())]),
+            OwnedValue::Str(String::new()),
+        ]);
+        let bytes = serialize_owned_value((&value).as_value());
+        // From a slice and from the doc store's `OwnedBytes`.
+        let mut slice: &[u8] = &bytes;
+        BorrowedStringsValue::deserialize(
+            BinaryValueDeserializer::from_reader(&mut slice, DOC_STORE_VERSION).unwrap(),
+        )
+        .unwrap();
+        let mut owned_bytes = common::OwnedBytes::new(bytes.clone());
+        BorrowedStringsValue::deserialize(
+            BinaryValueDeserializer::from_reader(&mut owned_bytes, DOC_STORE_VERSION).unwrap(),
+        )
+        .unwrap();
+        assert!(owned_bytes.is_empty());
+        let seen = BORROWED.with(|b| b.0.take());
+        assert_eq!(seen, ["one", "two", "", "one", "two", ""]);
+    }
+
+    #[test]
+    fn test_visit_str_rejects_invalid_utf8() {
+        let mut data = vec![type_codes::TEXT_CODE];
+        VInt(2).serialize(&mut data).unwrap();
+        data.extend_from_slice(&[0xff, 0xfe]);
+        let mut slice: &[u8] = &data;
+        let res = BorrowedStringsValue::deserialize(
+            BinaryValueDeserializer::from_reader(&mut slice, DOC_STORE_VERSION).unwrap(),
+        );
+        assert!(matches!(res, Err(DeserializeError::CorruptedValue(_))));
+        // The owned path reports the same error kind.
+        let mut slice: &[u8] = &data;
+        let res = <String as ValueDeserialize>::deserialize(
+            BinaryValueDeserializer::from_reader(&mut slice, DOC_STORE_VERSION).unwrap(),
+        );
+        assert!(matches!(res, Err(DeserializeError::CorruptedValue(_))));
+    }
+
+    #[test]
+    fn test_store_reader_get_with_next_field_or_skip() {
+        use crate::schema::{Schema, STORED, TEXT};
+        use crate::{Index, IndexWriter};
+        let mut schema_builder = Schema::builder();
+        let title = schema_builder.add_text_field("title", TEXT | STORED);
+        let body = schema_builder.add_text_field("body", TEXT | STORED);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer: IndexWriter = index.writer_for_tests().unwrap();
+        writer
+            .add_document(doc!(title => "the title", body => "a long body", title => "again"))
+            .unwrap();
+        writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        let store = searcher.segment_reader(0).get_store_reader(0).unwrap();
+        let fields = store.get::<KeepOne<0>>(0).unwrap().0;
+        assert_eq!(
+            fields,
+            vec![
+                (title, Some(OwnedValue::Str("the title".to_string()))),
+                (body, None),
+                (title, Some(OwnedValue::Str("again".to_string()))),
+            ]
         );
     }
 }
