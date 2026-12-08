@@ -1,7 +1,7 @@
 use std::ops::Bound;
 use std::sync::Arc;
 
-use super::{prefix_end, PhrasePrefixWeight};
+use super::{prefix_end, CompletionTermInfos, PhrasePrefixWeight};
 use crate::query::bm25::Bm25Weight;
 use crate::query::{
     EnableScoring, InvertedIndexRangeWeight, PositionBudget, Query, TermSetQuery, Weight,
@@ -31,6 +31,7 @@ pub struct PhrasePrefixQuery {
     prefix: (usize, Term),
     max_expansions: u32,
     completions: Option<Arc<Vec<Term>>>,
+    completion_term_infos: Option<CompletionTermInfos>,
     position_budget: Option<PositionBudget>,
 }
 
@@ -66,6 +67,7 @@ impl PhrasePrefixQuery {
             phrase_terms: terms,
             max_expansions: DEFAULT_MAX_EXPANSIONS,
             completions: None,
+            completion_term_infos: None,
             position_budget: None,
         }
     }
@@ -97,6 +99,31 @@ impl PhrasePrefixQuery {
         completions.sort_unstable();
         completions.dedup();
         self.completions = Some(Arc::new(completions));
+        self.completion_term_infos = None;
+    }
+
+    /// Supplies the expansion as [`PhrasePrefixQuery::set_completions`] does, together with
+    /// each segment's dictionary entries for it.
+    ///
+    /// When a segment's scorer is built, `term_infos` is called once with the segment's reader.
+    /// It returns the [`TermInfo`](crate::postings::TermInfo)s of the completions the segment
+    /// holds, in term order, and the scorer opens each completion's postings from its entry
+    /// instead of looking the completion up in the term dictionary. A caller that has already
+    /// read these entries (to size the scorer, for instance) hands them over and the dictionary
+    /// is read once. A completion whose entry is left out is not matched in that segment. When
+    /// `term_infos` returns `None`, the scorer looks each completion up, as with
+    /// [`PhrasePrefixQuery::set_completions`].
+    ///
+    /// # Panics
+    ///
+    /// If a completion does not belong to the query's field.
+    pub fn set_completions_with_term_infos(
+        &mut self,
+        completions: Vec<Term>,
+        term_infos: CompletionTermInfos,
+    ) {
+        self.set_completions(completions);
+        self.completion_term_infos = Some(term_infos);
     }
 
     /// The expansion supplied with [`PhrasePrefixQuery::set_completions`], sorted and
@@ -172,6 +199,9 @@ impl PhrasePrefixQuery {
         );
         if let Some(completions) = &self.completions {
             weight.set_completions(completions.clone());
+        }
+        if let Some(term_infos) = &self.completion_term_infos {
+            weight.set_completion_term_infos(term_infos.clone());
         }
         if let Some(position_budget) = &self.position_budget {
             weight.set_position_budget(position_budget.clone());

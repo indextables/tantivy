@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::{prefix_end, PhrasePrefixScorer};
+use super::{prefix_end, CompletionTermInfos, PhrasePrefixScorer};
 use crate::fieldnorm::FieldNormReader;
 use crate::index::SegmentReader;
 use crate::postings::SegmentPostings;
@@ -16,6 +16,7 @@ pub struct PhrasePrefixWeight {
     similarity_weight_opt: Option<Bm25Weight>,
     max_expansions: u32,
     completions: Option<Arc<Vec<Term>>>,
+    completion_term_infos: Option<CompletionTermInfos>,
     position_budget: Option<PositionBudget>,
 }
 
@@ -34,6 +35,7 @@ impl PhrasePrefixWeight {
             similarity_weight_opt,
             max_expansions,
             completions: None,
+            completion_term_infos: None,
             position_budget: None,
         }
     }
@@ -42,6 +44,12 @@ impl PhrasePrefixWeight {
     /// instead of the dictionary terms beginning with the prefix.
     pub(crate) fn set_completions(&mut self, completions: Arc<Vec<Term>>) {
         self.completions = Some(completions);
+    }
+
+    /// Opens the completions of each segment from the dictionary entries `term_infos` returns
+    /// for it (see [`super::PhrasePrefixQuery::set_completions_with_term_infos`]).
+    pub(crate) fn set_completion_term_infos(&mut self, term_infos: CompletionTermInfos) {
+        self.completion_term_infos = Some(term_infos);
     }
 
     /// Makes the scorers of this weight charge `position_budget` (see [`PositionBudget`]).
@@ -84,11 +92,24 @@ impl PhrasePrefixWeight {
         let inv_index = reader.inverted_index(self.prefix.1.field())?;
         if let Some(completions) = &self.completions {
             let mut suffixes = Vec::with_capacity(completions.len());
-            for completion in completions.iter() {
-                if let Some(postings) =
-                    inv_index.read_postings(completion, IndexRecordOption::WithFreqsAndPositions)?
-                {
-                    suffixes.push(postings);
+            let term_infos = self
+                .completion_term_infos
+                .as_ref()
+                .and_then(|term_infos| term_infos(reader));
+            if let Some(term_infos) = term_infos {
+                for term_info in &term_infos {
+                    suffixes.push(inv_index.read_postings_from_terminfo(
+                        term_info,
+                        IndexRecordOption::WithFreqsAndPositions,
+                    )?);
+                }
+            } else {
+                for completion in completions.iter() {
+                    if let Some(postings) = inv_index
+                        .read_postings(completion, IndexRecordOption::WithFreqsAndPositions)?
+                    {
+                        suffixes.push(postings);
+                    }
                 }
             }
             return Ok(Some(PhrasePrefixScorer::new(
@@ -357,6 +378,70 @@ mod tests {
         let mut single = PhrasePrefixQuery::new(vec![term("d")]);
         single.set_completions(vec![term("de"), term("df")]);
         assert_eq!(matching_docs(&index, &single)?, vec![1, 2]);
+        Ok(())
+    }
+
+    /// The scorer opens each completion from the dictionary entry the caller supplies for the
+    /// segment, and looks nothing up: a completion whose entry is left out matches nothing.
+    #[test]
+    pub fn test_phrase_prefix_from_completions_with_term_infos() -> crate::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use crate::postings::TermInfo;
+        use crate::SegmentReader;
+
+        let index = create_index(&["aa bb dd", "aa bb de", "aa bb df", "dd", "aa bb cc dd"])?;
+        let text_field = index.schema().get_field("text").unwrap();
+        let term = |text: &str| Term::from_field_text(text_field, text);
+        fn entries(
+            reader: &SegmentReader,
+            field: crate::schema::Field,
+            keys: &[&str],
+        ) -> Vec<TermInfo> {
+            let inverted = reader.inverted_index(field).unwrap();
+            keys.iter()
+                .filter_map(|key| {
+                    inverted
+                        .get_term_info(&Term::from_field_text(field, key))
+                        .unwrap()
+                })
+                .collect()
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // Every completion's entry supplied: the same matches as `set_completions`.
+        let mut query = PhrasePrefixQuery::new(vec![term("aa"), term("bb"), term("d")]);
+        let counter = calls.clone();
+        query.set_completions_with_term_infos(
+            vec![term("df"), term("dz"), term("dd")],
+            Arc::new(move |reader: &SegmentReader| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Some(entries(reader, text_field, &["dd", "df", "dz"]))
+            }),
+        );
+        assert_eq!(
+            query.completions(),
+            Some(&[term("dd"), term("df"), term("dz")][..])
+        );
+        assert_eq!(matching_docs(&index, &query)?, vec![0, 2]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Only `df`'s entry supplied: `dd` is never looked up, so its documents do not match.
+        let mut subset = PhrasePrefixQuery::new(vec![term("aa"), term("bb"), term("d")]);
+        subset.set_completions_with_term_infos(
+            vec![term("dd"), term("df")],
+            Arc::new(move |reader: &SegmentReader| Some(entries(reader, text_field, &["df"]))),
+        );
+        assert_eq!(matching_docs(&index, &subset)?, vec![2]);
+
+        // No entries for the segment: each completion is looked up.
+        let mut fallback = PhrasePrefixQuery::new(vec![term("aa"), term("bb"), term("d")]);
+        fallback.set_completions_with_term_infos(
+            vec![term("dd"), term("df")],
+            Arc::new(|_: &SegmentReader| None),
+        );
+        assert_eq!(matching_docs(&index, &fallback)?, vec![0, 2]);
         Ok(())
     }
 

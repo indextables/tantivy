@@ -383,10 +383,13 @@ impl InvertedIndexReader {
 
     /// Bounds the largest term frequency of a term with positions in this segment.
     ///
-    /// Reads the posting list's skip data and, for a partial block, the positions header.
-    /// It does not decode postings or positions. A term without positions is unsupported.
+    /// Reads the posting list only, never the positions: the skip data bounds each full block
+    /// of 128 documents, and the frequencies of the last partial block are decoded exactly.
+    /// A posting list of at most 4 KiB is read once; a longer one takes one read for its skip
+    /// data and one for its partial block. A term without positions is unsupported.
     pub fn term_freq_upper_bound(&self, term_info: &TermInfo) -> io::Result<u32> {
-        let doc_freq = term_info.doc_freq;
+        const SHORT_LIST: usize = 4_096;
+        let doc_freq = term_info.doc_freq as usize;
         if doc_freq == 0 {
             return Ok(0);
         }
@@ -396,50 +399,75 @@ impl InvertedIndexReader {
                 "term has no positions",
             ));
         }
+        let range = term_info.postings_range.clone();
+        let whole = if range.len() <= SHORT_LIST {
+            Some(self.postings_file_slice.read_bytes_slice(range.clone())?)
+        } else {
+            None
+        };
+        let read = |part: Range<usize>| -> io::Result<OwnedBytes> {
+            match &whole {
+                Some(bytes) => Ok(bytes.slice(part.start - range.start..part.end - range.start)),
+                None => self.postings_file_slice.read_bytes_slice(part),
+            }
+        };
+        let invalid =
+            |message: &str| io::Error::new(io::ErrorKind::InvalidData, message.to_string());
 
-        let blocks = doc_freq as usize / COMPRESSION_BLOCK_SIZE;
+        let blocks = doc_freq / COMPRESSION_BLOCK_SIZE;
         let mut bound = 0;
-        let mut block_positions = 0_u64;
+        let mut tail_start = range.start;
         if blocks != 0 {
             let skip_bytes = blocks * crate::postings::POSITION_SKIP_ENTRY_LEN;
             // A VInt records the skip data length before the first entry.
-            let start = term_info.postings_range.start;
-            let end = term_info.postings_range.end.min(start + skip_bytes + 10);
-            let mut bytes = self.postings_file_slice.read_bytes_slice(start..end)?;
+            let mut bytes = read(range.start..range.end.min(range.start + skip_bytes + 10))?;
+            let read_len = bytes.len();
             let skip_len = VInt::deserialize_u64(&mut bytes)?;
             if skip_len != skip_bytes as u64 || bytes.len() < skip_bytes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid positions skip data",
-                ));
+                return Err(invalid("invalid positions skip data"));
             }
-            let mut skips = SkipReader::new(bytes, doc_freq, self.record_option);
+            tail_start = range.start + (read_len - bytes.len()) + skip_bytes;
+            let mut skips = SkipReader::new(bytes, doc_freq as u32, self.record_option);
             while let BlockInfo::BitPacked {
+                doc_num_bits,
                 tf_num_bits,
                 tf_sum,
                 ..
             } = skips.block_info()
             {
+                if doc_num_bits > 32 || tf_num_bits > 32 {
+                    return Err(invalid("invalid term frequency block"));
+                }
                 // The bitpacker encodes frequencies minus one. A 32-bit width can
                 // represent any u32 frequency.
                 let bits_bound = 1_u32
                     .checked_shl(u32::from(tf_num_bits))
                     .unwrap_or(u32::MAX);
                 bound = bound.max(tf_sum.min(bits_bound));
-                block_positions += u64::from(tf_sum);
+                tail_start +=
+                    compressed_block_size(doc_num_bits) + compressed_block_size(tf_num_bits);
                 skips.advance();
             }
         }
-        if doc_freq as usize % COMPRESSION_BLOCK_SIZE != 0 {
-            let start = term_info.positions_range.start;
-            let end = term_info.positions_range.end.min(start + 10);
-            let mut header = self.positions_file_slice.read_bytes_slice(start..end)?;
-            let position_blocks = VInt::deserialize_u64(&mut header)?;
-            let total_bound = position_blocks
-                .saturating_mul(POSITION_BLOCK_SIZE as u64)
-                .saturating_add(POSITION_BLOCK_SIZE as u64 - 1);
-            let tail_bound = total_bound.saturating_sub(block_positions);
-            bound = bound.max(u32::try_from(tail_bound).unwrap_or(u32::MAX));
+        let tail_docs = doc_freq % COMPRESSION_BLOCK_SIZE;
+        if tail_docs != 0 {
+            // The tail holds one VInt doc delta and one VInt frequency per document.
+            if tail_start > range.end || range.end - tail_start > 10 * tail_docs {
+                return Err(invalid("invalid postings tail length"));
+            }
+            let tail = BlockSegmentPostings::open(
+                tail_docs as u32,
+                read(tail_start..range.end)?,
+                self.record_option,
+                IndexRecordOption::WithFreqs,
+            )?;
+            bound = bound.max(
+                tail.freqs()[..tail.block_len()]
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0),
+            );
         }
         Ok(bound)
     }
@@ -510,8 +538,14 @@ impl InvertedIndexReader {
                     let block_max = if tf_num_bits == 0 {
                         u32::from(strict_delta_encoded)
                     } else {
-                        let bytes = self.postings_file_slice.read_bytes_slice(freq_start..freq_end)?;
-                        decoder.uncompress_block_unsorted(&bytes, tf_num_bits, strict_delta_encoded);
+                        let bytes = self
+                            .postings_file_slice
+                            .read_bytes_slice(freq_start..freq_end)?;
+                        decoder.uncompress_block_unsorted(
+                            &bytes,
+                            tf_num_bits,
+                            strict_delta_encoded,
+                        );
                         decoder.output_array().iter().copied().max().unwrap_or(0)
                     };
                     maximum = maximum.max(block_max);
@@ -767,7 +801,9 @@ impl InvertedIndexReader {
     /// block index, which opening this reader loaded.
     #[cfg(feature = "quickwit")]
     pub fn warm_postings_automaton_block_entries<A: Automaton>(&self, automaton: &A) -> usize
-    where A::State: Clone {
+    where
+        A::State: Clone,
+    {
         self.termdict
             .block_entry_count(automaton, MERGE_HOLES_UNDER_BYTES)
             + self.termdict.block_entry_count(automaton, 0)
@@ -1308,6 +1344,15 @@ mod descriptor_channel_tests {
 
 #[cfg(test)]
 mod term_freq_tests {
+    use std::io;
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use common::{HasLen, OwnedBytes};
+
+    use super::InvertedIndexReader;
+    use crate::directory::{FileHandle, FileSlice};
     use crate::schema::{Schema, TEXT};
     use crate::{Index, TantivyDocument, Term};
 
@@ -1338,9 +1383,9 @@ mod term_freq_tests {
         for (key, expected, exact) in [
             ("full", 1, 1),
             ("spike", 16, 9),
-            ("tail", 383, 257),
-            ("uniform", 127, 1),
-            ("tiny", 127, 1),
+            ("tail", 257, 257),
+            ("uniform", 1, 1),
+            ("tiny", 1, 1),
         ] {
             let info = reader
                 .get_term_info(&Term::from_field_text(field, key))?
@@ -1358,6 +1403,94 @@ mod term_freq_tests {
             }
             assert!(reader.term_freq_length_bound(&info) >= maximum, "{key}");
         }
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct CountingBytes {
+        bytes: OwnedBytes,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl HasLen for CountingBytes {
+        fn len(&self) -> usize {
+            self.bytes.len()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FileHandle for CountingBytes {
+        fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.bytes.slice(range))
+        }
+    }
+
+    /// The reader's posting list behind a read counter, with no positions file: a read of the
+    /// positions fails.
+    fn postings_only(
+        reader: &InvertedIndexReader,
+    ) -> io::Result<(InvertedIndexReader, Arc<AtomicUsize>)> {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let handle = CountingBytes {
+            bytes: reader.postings_file_slice.read_bytes()?,
+            reads: reads.clone(),
+        };
+        Ok((
+            InvertedIndexReader {
+                termdict: reader.termdict.clone(),
+                postings_file_slice: FileSlice::new(Arc::new(handle)),
+                positions_file_slice: FileSlice::empty(),
+                record_option: reader.record_option,
+                total_num_tokens: reader.total_num_tokens,
+            },
+            reads,
+        ))
+    }
+
+    /// The bound reads the posting list only: the positions range is the larger one and the
+    /// one a caller's cache is least likely to hold. A short list takes one read; a long list
+    /// reads its skip data and its tail block.
+    #[test]
+    fn term_freq_upper_bound_reads_the_posting_list_only() -> crate::Result<()> {
+        let mut schema = Schema::builder();
+        let field = schema.add_text_field("text", TEXT);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_for_tests::<TantivyDocument>()?;
+        for doc in 0..20_000u32 {
+            let mut text = format!("short{} ", doc % 2);
+            if doc < 2_000 {
+                text.push_str("quick ");
+            }
+            if doc % 3 == 0 {
+                text.push_str(&"long ".repeat(1 + (doc as usize % 7)));
+            }
+            writer.add_document(doc!(field => text))?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let reader = searcher.segment_reader(0).inverted_index(field)?;
+        let (counted, reads) = postings_only(&reader)?;
+        for (key, max_reads) in [("quick", 1), ("short0", 2), ("long", 2)] {
+            let info = reader
+                .get_term_info(&Term::from_field_text(field, key))?
+                .unwrap();
+            let maximum = reader.max_term_freq(&info)?;
+            reads.store(0, Ordering::SeqCst);
+            let bound = counted.term_freq_upper_bound(&info)?;
+            let made = reads.load(Ordering::SeqCst);
+            assert!(bound >= maximum, "{key}: {bound} < {maximum}");
+            assert!(made <= max_reads, "{key}: {made} posting list reads");
+            if info.postings_range.len() <= 4_096 {
+                assert_eq!(made, 1, "{key}: a short list takes one read");
+            }
+        }
+        // The tail block's frequencies are exact.
+        let info = reader
+            .get_term_info(&Term::from_field_text(field, "quick"))?
+            .unwrap();
+        assert_eq!(info.doc_freq, 2_000);
+        assert_eq!(counted.term_freq_upper_bound(&info)?, 1);
         Ok(())
     }
 }
