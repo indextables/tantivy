@@ -367,6 +367,20 @@ impl InvertedIndexReader {
         )
     }
 
+    /// Bounds the maximum per-document frequency of a term with positions without making a read.
+    ///
+    /// The positions range starts with a VInt block count and stores one bit-width byte per
+    /// full block of 128 positions, even for a zero-bit block. The packed blocks are followed
+    /// by a VInt tail of at most 127 positions. A range of L bytes therefore holds at most
+    /// 128 * L + 127 positions across all documents.
+    pub fn term_freq_length_bound(&self, term_info: &TermInfo) -> u32 {
+        let block_size = POSITION_BLOCK_SIZE as u64;
+        let bound = (term_info.positions_range.len() as u64)
+            .saturating_mul(block_size)
+            .saturating_add(block_size - 1);
+        u32::try_from(bound).unwrap_or(u32::MAX)
+    }
+
     /// Bounds the largest term frequency of a term with positions in this segment.
     ///
     /// Reads the posting list's skip data and, for a partial block, the positions header.
@@ -1314,6 +1328,7 @@ mod term_freq_tests {
             }
             if doc == 128 {
                 text.push_str(&"tail ".repeat(257));
+                text.push_str("tiny ");
             }
             writer.add_document(doc!(field => text))?;
         }
@@ -1325,12 +1340,23 @@ mod term_freq_tests {
             ("spike", 16, 9),
             ("tail", 383, 257),
             ("uniform", 127, 1),
+            ("tiny", 127, 1),
         ] {
             let info = reader
                 .get_term_info(&Term::from_field_text(field, key))?
                 .unwrap();
             assert_eq!(reader.term_freq_upper_bound(&info)?, expected, "{key}");
-            assert_eq!(reader.max_term_freq(&info)?, exact, "{key}");
+            let maximum = reader.max_term_freq(&info)?;
+            assert_eq!(maximum, exact, "{key}");
+            if key == "uniform" {
+                // The first 128 positions form a zero-bit block, followed by one VInt.
+                let bytes = reader
+                    .positions_file_slice
+                    .read_bytes_slice(info.positions_range.clone())?;
+                assert_eq!(bytes.len(), 3);
+                assert_eq!(bytes.as_slice()[1], 0);
+            }
+            assert!(reader.term_freq_length_bound(&info) >= maximum, "{key}");
         }
         Ok(())
     }
