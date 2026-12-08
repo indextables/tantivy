@@ -22,7 +22,7 @@ use tantivy_fst::automaton::{AlwaysMatch, Automaton};
 use crate::directory::FileHandle;
 use crate::directory::FileSlice;
 use crate::positions::{PositionReader, COMPRESSION_BLOCK_SIZE as POSITION_BLOCK_SIZE};
-use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
+use crate::postings::compression::{compressed_block_size, BlockDecoder, COMPRESSION_BLOCK_SIZE};
 use crate::postings::{BlockInfo, BlockSegmentPostings, SegmentPostings, SkipReader, TermInfo};
 use crate::schema::{IndexRecordOption, Term, Type};
 use crate::termdict::TermDictionary;
@@ -428,6 +428,111 @@ impl InvertedIndexReader {
             bound = bound.max(u32::try_from(tail_bound).unwrap_or(u32::MAX));
         }
         Ok(bound)
+    }
+
+    /// Returns the maximum term frequency of a term with positions in this segment.
+    ///
+    /// Decodes frequencies in the posting list a block at a time. Reads at most
+    /// 1,280 bytes at once and does not read positions. A term without positions
+    /// is unsupported.
+    pub fn max_term_freq(&self, term_info: &TermInfo) -> io::Result<u32> {
+        const SKIP_CHUNK: usize = 64;
+        let doc_freq = term_info.doc_freq as usize;
+        if doc_freq == 0 {
+            return Ok(0);
+        }
+        if !self.record_option.has_positions() || term_info.positions_range.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "term has no positions",
+            ));
+        }
+        let blocks = doc_freq / COMPRESSION_BLOCK_SIZE;
+        let mut postings_start = term_info.postings_range.start;
+        let postings_end = term_info.postings_range.end;
+        let mut maximum = 0;
+        if blocks != 0 {
+            let entry_len = crate::postings::POSITION_SKIP_ENTRY_LEN;
+            let mut header = self
+                .postings_file_slice
+                .read_bytes_slice(postings_start..postings_end.min(postings_start + 10))?;
+            let header_len = header.len();
+            let skip_len = VInt::deserialize_u64(&mut header)?;
+            if skip_len != (blocks * entry_len) as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid positions skip data",
+                ));
+            }
+            let skip_start = postings_start + header_len - header.len();
+            postings_start = skip_start + skip_len as usize;
+
+            let mut decoder = BlockDecoder::default();
+            for first in (0..blocks).step_by(SKIP_CHUNK) {
+                let count = SKIP_CHUNK.min(blocks - first);
+                let begin = skip_start + first * entry_len;
+                let end = begin + count * entry_len;
+                if end > postings_end {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                let bytes = self.postings_file_slice.read_bytes_slice(begin..end)?;
+                let docs = (count * COMPRESSION_BLOCK_SIZE) as u32;
+                let mut skips = SkipReader::new(bytes, docs, self.record_option);
+                while let BlockInfo::BitPacked {
+                    doc_num_bits,
+                    tf_num_bits,
+                    strict_delta_encoded,
+                    ..
+                } = skips.block_info()
+                {
+                    let freq_start = postings_start + compressed_block_size(doc_num_bits);
+                    let freq_end = freq_start + compressed_block_size(tf_num_bits);
+                    if freq_end > postings_end || tf_num_bits > 32 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid term frequency block",
+                        ));
+                    }
+                    let block_max = if tf_num_bits == 0 {
+                        u32::from(strict_delta_encoded)
+                    } else {
+                        let bytes = self.postings_file_slice.read_bytes_slice(freq_start..freq_end)?;
+                        decoder.uncompress_block_unsorted(&bytes, tf_num_bits, strict_delta_encoded);
+                        decoder.output_array().iter().copied().max().unwrap_or(0)
+                    };
+                    maximum = maximum.max(block_max);
+                    postings_start = freq_end;
+                    skips.advance();
+                }
+            }
+        }
+        let tail_docs = doc_freq % COMPRESSION_BLOCK_SIZE;
+        if tail_docs != 0 {
+            // The tail holds one VInt doc delta and one VInt frequency per document.
+            if postings_end.saturating_sub(postings_start) > 10 * tail_docs {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid postings tail length",
+                ));
+            }
+            let bytes = self
+                .postings_file_slice
+                .read_bytes_slice(postings_start..postings_end)?;
+            let tail = BlockSegmentPostings::open(
+                tail_docs as u32,
+                bytes,
+                self.record_option,
+                IndexRecordOption::WithFreqs,
+            )?;
+            maximum = maximum.max(
+                tail.freqs()[..tail.block_len()]
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0),
+            );
+        }
+        Ok(maximum)
     }
 
     /// Returns a posting object given a `term_info`.
@@ -1215,11 +1320,17 @@ mod term_freq_tests {
         writer.commit()?;
         let searcher = index.reader()?.searcher();
         let reader = searcher.segment_reader(0).inverted_index(field)?;
-        for (key, expected) in [("full", 1), ("spike", 16), ("tail", 383), ("uniform", 127)] {
+        for (key, expected, exact) in [
+            ("full", 1, 1),
+            ("spike", 16, 9),
+            ("tail", 383, 257),
+            ("uniform", 127, 1),
+        ] {
             let info = reader
                 .get_term_info(&Term::from_field_text(field, key))?
                 .unwrap();
             assert_eq!(reader.term_freq_upper_bound(&info)?, expected, "{key}");
+            assert_eq!(reader.max_term_freq(&info)?, exact, "{key}");
         }
         Ok(())
     }
