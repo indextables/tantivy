@@ -8,9 +8,9 @@ mod automaton_bitset_tests;
 mod warm_term_info_range_tests;
 
 use common::json_path_writer::JSON_END_OF_PATH;
-use common::{BinarySerializable, ByteCount};
+use common::{BinarySerializable, ByteCount, VInt};
 #[cfg(feature = "quickwit")]
-use common::{BitSet, OwnedBytes, VInt};
+use common::{BitSet, OwnedBytes};
 #[cfg(feature = "quickwit")]
 use futures_util::{FutureExt, StreamExt, TryStreamExt};
 #[cfg(feature = "quickwit")]
@@ -21,8 +21,9 @@ use tantivy_fst::automaton::{AlwaysMatch, Automaton};
 #[cfg(feature = "quickwit")]
 use crate::directory::FileHandle;
 use crate::directory::FileSlice;
-use crate::positions::PositionReader;
-use crate::postings::{BlockSegmentPostings, SegmentPostings, TermInfo};
+use crate::positions::{PositionReader, COMPRESSION_BLOCK_SIZE as POSITION_BLOCK_SIZE};
+use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
+use crate::postings::{BlockInfo, BlockSegmentPostings, SegmentPostings, SkipReader, TermInfo};
 use crate::schema::{IndexRecordOption, Term, Type};
 use crate::termdict::TermDictionary;
 
@@ -364,6 +365,69 @@ impl InvertedIndexReader {
             self.record_option,
             requested_option,
         )
+    }
+
+    /// Bounds the largest term frequency of a term with positions in this segment.
+    ///
+    /// Reads the posting list's skip data and, for a partial block, the positions header.
+    /// It does not decode postings or positions. A term without positions is unsupported.
+    pub fn term_freq_upper_bound(&self, term_info: &TermInfo) -> io::Result<u32> {
+        let doc_freq = term_info.doc_freq;
+        if doc_freq == 0 {
+            return Ok(0);
+        }
+        if !self.record_option.has_positions() || term_info.positions_range.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "term has no positions",
+            ));
+        }
+
+        let blocks = doc_freq as usize / COMPRESSION_BLOCK_SIZE;
+        let mut bound = 0;
+        let mut block_positions = 0_u64;
+        if blocks != 0 {
+            let skip_bytes = blocks * crate::postings::POSITION_SKIP_ENTRY_LEN;
+            // A VInt records the skip data length before the first entry.
+            let start = term_info.postings_range.start;
+            let end = term_info.postings_range.end.min(start + skip_bytes + 10);
+            let mut bytes = self.postings_file_slice.read_bytes_slice(start..end)?;
+            let skip_len = VInt::deserialize_u64(&mut bytes)?;
+            if skip_len != skip_bytes as u64 || bytes.len() < skip_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid positions skip data",
+                ));
+            }
+            let mut skips = SkipReader::new(bytes, doc_freq, self.record_option);
+            while let BlockInfo::BitPacked {
+                tf_num_bits,
+                tf_sum,
+                ..
+            } = skips.block_info()
+            {
+                // The bitpacker encodes frequencies minus one. A 32-bit width can
+                // represent any u32 frequency.
+                let bits_bound = 1_u32
+                    .checked_shl(u32::from(tf_num_bits))
+                    .unwrap_or(u32::MAX);
+                bound = bound.max(tf_sum.min(bits_bound));
+                block_positions += u64::from(tf_sum);
+                skips.advance();
+            }
+        }
+        if doc_freq as usize % COMPRESSION_BLOCK_SIZE != 0 {
+            let start = term_info.positions_range.start;
+            let end = term_info.positions_range.end.min(start + 10);
+            let mut header = self.positions_file_slice.read_bytes_slice(start..end)?;
+            let position_blocks = VInt::deserialize_u64(&mut header)?;
+            let total_bound = position_blocks
+                .saturating_mul(POSITION_BLOCK_SIZE as u64)
+                .saturating_add(POSITION_BLOCK_SIZE as u64 - 1);
+            let tail_bound = total_bound.saturating_sub(block_positions);
+            bound = bound.max(u32::try_from(tail_bound).unwrap_or(u32::MAX));
+        }
+        Ok(bound)
     }
 
     /// Returns a posting object given a `term_info`.
@@ -1120,5 +1184,43 @@ mod descriptor_channel_tests {
             POSTING_RANGE_CHANNEL_BYTES
                 >= (POSTING_RANGE_CHANNEL_CAPACITY + 1) * std::mem::size_of::<Range<usize>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod term_freq_tests {
+    use crate::schema::{Schema, TEXT};
+    use crate::{Index, TantivyDocument, Term};
+
+    #[test]
+    fn term_freq_upper_bound_covers_full_blocks_and_vint_tails() -> crate::Result<()> {
+        let mut schema = Schema::builder();
+        let field = schema.add_text_field("text", TEXT);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_for_tests::<TantivyDocument>()?;
+        for doc in 0..129 {
+            let mut text = String::from("uniform ");
+            if doc < 128 {
+                text.push_str("full ");
+                text.push_str("spike ");
+                if doc == 12 {
+                    text.push_str(&"spike ".repeat(8));
+                }
+            }
+            if doc == 128 {
+                text.push_str(&"tail ".repeat(257));
+            }
+            writer.add_document(doc!(field => text))?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let reader = searcher.segment_reader(0).inverted_index(field)?;
+        for (key, expected) in [("full", 1), ("spike", 16), ("tail", 383), ("uniform", 127)] {
+            let info = reader
+                .get_term_info(&Term::from_field_text(field, key))?
+                .unwrap();
+            assert_eq!(reader.term_freq_upper_bound(&info)?, expected, "{key}");
+        }
+        Ok(())
     }
 }

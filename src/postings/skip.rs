@@ -89,6 +89,8 @@ impl SkipSerializer {
     }
 }
 
+pub(crate) const POSITION_SKIP_ENTRY_LEN: usize = 12;
+
 #[derive(Clone)]
 pub(crate) struct SkipReader {
     last_doc_in_block: DocId,
@@ -238,7 +240,7 @@ impl SkipReader {
                 let tf_sum = read_u32(&bytes[6..10]);
                 let block_wand_fieldnorm_id = bytes[10];
                 let block_wand_term_freq = decode_block_wand_max_tf(bytes[11]);
-                advance_len = 12;
+                advance_len = POSITION_SKIP_ENTRY_LEN;
                 self.block_info = BlockInfo::BitPacked {
                     doc_num_bits,
                     strict_delta_encoded,

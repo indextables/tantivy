@@ -32,7 +32,7 @@ pub use self::postings::Postings;
 pub(crate) use self::postings_writer::{serialize_postings, IndexingPosition, PostingsWriter};
 pub use self::segment_postings::SegmentPostings;
 pub use self::serializer::{FieldSerializer, InvertedIndexSerializer};
-pub(crate) use self::skip::{BlockInfo, SkipReader};
+pub(crate) use self::skip::{BlockInfo, SkipReader, POSITION_SKIP_ENTRY_LEN};
 pub use self::term_info::TermInfo;
 
 #[expect(clippy::enum_variant_names)]
