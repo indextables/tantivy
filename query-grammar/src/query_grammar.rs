@@ -144,10 +144,26 @@ fn relaxed_word(inp: &str) -> IResult<&str, &str> {
     )))(inp)
 }
 
+/// A negative number: `-` followed by a word that, sign included, reads as an `f64` other than
+/// NaN (`-1`, `-1.5`, `-1e5`, `-.5`, `-inf`, `-Infinity`), as the lenient parser reads it;
+/// otherwise `-` followed by digits and an optional fraction (the `-1` of `-1*` or `-1.5~2`).
+/// It is tried in value position only: a `-` that starts a clause is the exclusion operator,
+/// consumed before any leaf is parsed.
 fn negative_number(inp: &str) -> IResult<&str, &str> {
-    recognize(preceded(
-        char('-'),
-        tuple((digit1, opt(tuple((char('.'), digit1))))),
+    alt((
+        verify(
+            recognize(tuple((
+                char('-'),
+                many1(satisfy(|c: char| {
+                    !c.is_whitespace() && !ESCAPE_IN_WORD.contains(&c)
+                })),
+            ))),
+            |number: &str| number.parse::<f64>().is_ok_and(|value| !value.is_nan()),
+        ),
+        recognize(preceded(
+            char('-'),
+            tuple((digit1, opt(tuple((char('.'), digit1))))),
+        )),
     ))(inp)
 }
 
