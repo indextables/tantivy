@@ -1841,6 +1841,72 @@ mod test {
         test_parse_query_to_ast_helper("a:*\\:foo", "\"a\":*:foo");
     }
 
+    // A signed number in value position (after `field:`, as a set member, as a range bound, or
+    // as the operand of NOT or of a clause's `-`) is one term, as the lenient parser already
+    // reads it. A `-` at the start of a clause is always the exclusion operator.
+    #[test]
+    fn test_signed_number_terms() {
+        // Terms after a field name, any `f64` text form, sign included.
+        test_parse_query_to_ast_helper("abc:-1e5", "\"abc\":-1e5");
+        test_parse_query_to_ast_helper("abc:-1E+5", "\"abc\":-1E+5");
+        test_parse_query_to_ast_helper("abc:-2.5e-3", "\"abc\":-2.5e-3");
+        test_parse_query_to_ast_helper("abc:-.5", "\"abc\":-.5");
+        test_parse_query_to_ast_helper("abc:-5.", "\"abc\":-5.");
+        test_parse_query_to_ast_helper("abc:-inf", "\"abc\":-inf");
+        test_parse_query_to_ast_helper("abc:-Infinity", "\"abc\":-Infinity");
+        test_parse_query_to_ast_helper("abc: -1e5", "\"abc\":-1e5");
+        test_parse_query_to_ast_helper("abc:-1e400", "\"abc\":-1e400");
+        test_parse_query_to_ast_helper("abc:-1e5^2", "(\"abc\":-1e5)^2");
+        test_parse_query_to_ast_helper("(abc:-1e5)", "\"abc\":-1e5");
+        // Set members.
+        test_parse_query_to_ast_helper("abc: IN [-inf -1e5 +inf]", r#""abc": IN ["-inf" "-1e5" "+inf"]"#);
+        // Range bounds.
+        test_parse_query_to_ast_helper("abc:[-1e5 TO -1e-5]", "\"abc\":[\"-1e5\" TO \"-1e-5\"]");
+        test_parse_query_to_ast_helper("abc:{-1.5E2 TO 0}", "\"abc\":{\"-1.5E2\" TO \"0\"}");
+        test_parse_query_to_ast_helper("abc:>=-1e5", "\"abc\":[\"-1e5\" TO \"*\"}");
+        test_parse_query_to_ast_helper("abc:<-2.5e3", "\"abc\":{\"*\" TO \"-2.5e3\"}");
+        // The operand of NOT and of a clause's `-` may itself be signed.
+        test_parse_query_to_ast_helper("NOT -1e5", "(--1e5)");
+        test_parse_query_to_ast_helper("--inf", "(--inf)");
+        // In a clause after the first, the strict parser used to end the term at `-1` and read
+        // the rest of the word as another clause (`(*a -"abc":-1 *e5)`); it is one term.
+        test_parse_query_to_ast_helper("a -abc:-1e5", "(*a -\"abc\":-1e5)");
+        test_parse_query_to_ast_helper("a abc:>=-1e5", "(*a *\"abc\":[\"-1e5\" TO \"*\"})");
+        // A `-` at the start of a clause stays the exclusion operator.
+        test_parse_query_to_ast_helper("-1e5", "(-1e5)");
+        test_parse_query_to_ast_helper("-inf", "(-inf)");
+        test_parse_query_to_ast_helper("a -1e5", "(*a -1e5)");
+        test_parse_query_to_ast_helper("abc:(-1e5 b)", "(-\"abc\":1e5 *\"abc\":b)");
+        // A signed word that is not a number, or NaN, is not a term.
+        assert!(parse_to_ast("abc:-toto").is_err());
+        assert!(parse_to_ast("abc:-nan").is_err());
+        assert!(parse_to_ast("abc:-1e5x").is_err());
+        assert!(parse_to_ast("abc: IN [-toto]").is_err());
+        assert!(parse_to_ast("abc:-2024-01-01").is_err());
+    }
+
+    // The forms the strict grammar accepted before signed numbers keep their parse.
+    #[test]
+    fn test_negative_number_forms_unchanged() {
+        test_parse_query_to_ast_helper("abc:-1", "\"abc\":-1");
+        test_parse_query_to_ast_helper("abc:-1.5", "\"abc\":-1.5");
+        test_parse_query_to_ast_helper("abc:-1*", "\"abc\":-1*");
+        test_parse_query_to_ast_helper("abc:-1.5~2", "\"abc\":-1.5~2");
+        test_parse_query_to_ast_helper("abc: IN [-1 2]", r#""abc": IN ["-1" "2"]"#);
+        test_parse_query_to_ast_helper("abc:[-1 TO 1.5}", "\"abc\":[\"-1\" TO \"1.5\"}");
+        test_parse_query_to_ast_helper("abc:[-inf TO 0]", "\"abc\":[\"-inf\" TO \"0\"]");
+        test_parse_query_to_ast_helper("abc:>=-inf", "\"abc\":[\"-inf\" TO \"*\"}");
+        test_parse_query_to_ast_helper("abc:+inf", "\"abc\":+inf");
+        test_parse_query_to_ast_helper("abc:2024-01-01", "\"abc\":2024-01-01");
+        test_parse_query_to_ast_helper("NOT -1", "(--1)");
+        test_parse_query_to_ast_helper("--1", "(--1)");
+        // Clauses separated by whitespace stay separate clauses.
+        test_parse_query_to_ast_helper("a abc:-1 e5", "(*a *\"abc\":-1 *e5)");
+        test_parse_query_to_ast_helper("-abc:-1", "(-\"abc\":-1)");
+        test_parse_query_to_ast_helper("-1", "(-1)");
+        test_parse_query_to_ast_helper("a-b", "a-b");
+    }
+
     #[test]
     fn test_not_queries_are_consistent() {
         test_parse_query_to_ast_helper("tata -toto", "(*tata -toto)");
