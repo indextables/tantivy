@@ -1,6 +1,7 @@
 use columnar::NumericalValue;
 use common::json_path_writer::{JSON_END_OF_PATH, JSON_PATH_SEGMENT_SEP};
-use common::{replace_in_place, JsonPathWriter};
+use common::replace_in_place;
+pub use common::JsonPathWriter;
 use rustc_hash::FxHashMap;
 
 use crate::indexer::indexing_term::IndexingTerm;
@@ -52,7 +53,7 @@ use crate::{DateTime, DocId, Term};
 /// We can therefore afford working with a map that is not imperfect. It is fine if several
 /// path map to the same index position as long as the probability is relatively low.
 #[derive(Default)]
-pub(crate) struct IndexingPositionsPerPath {
+pub struct IndexingPositionsPerPath {
     positions_per_path: FxHashMap<u32, IndexingPosition>,
 }
 
@@ -60,6 +61,7 @@ impl IndexingPositionsPerPath {
     fn get_position_from_id(&mut self, id: u32) -> &mut IndexingPosition {
         self.positions_per_path.entry(id).or_default()
     }
+    /// Forgets every recorded position. Call it before the first value of each document.
     pub fn clear(&mut self) {
         self.positions_per_path.clear();
     }
@@ -103,8 +105,29 @@ fn index_json_object<'a, V: Value<'a>>(
     }
 }
 
+/// Visits a JSON value the way a JSON field is indexed, handing each of its terms to
+/// `postings_writer`.
+///
+/// Object keys are appended to `json_path_writer`, and the elements of an array share the path of
+/// the array. Each string leaf is tokenized with `text_analyzer` and goes through
+/// [`PostingsWriter::index_text`]. Every other leaf is a single term passed to
+/// [`PostingsWriter::subscribe`] at position 0: a number is coerced to its canonical type (`i64`,
+/// then `u64`, then `f64`), and a date is truncated to [`DATE_TIME_PRECISION_INDEXED`]. Null
+/// leaves, non-finite floats, and the members of a key that contains a zero byte emit no term.
+///
+/// The value bytes of an emitted term are the big endian id of the path in
+/// [`IndexingContext::path_to_unordered_id`] (4 bytes), the code of the leaf's [`Type`] (1 byte),
+/// and the value.
+///
+/// The caller sets the field of `term_buffer`, clears `json_path_writer` before each value, and
+/// clears `positions_per_path` before the first value of each document.
+///
+/// # Panics
+///
+/// Panics on a leaf type that JSON fields do not support: pre-tokenized string, bytes, facet, IP
+/// address, or custom.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn index_json_value<'a, V: Value<'a>>(
+pub fn index_json_value<'a, V: Value<'a>>(
     doc: DocId,
     json_value: V,
     text_analyzer: &mut TextAnalyzer,

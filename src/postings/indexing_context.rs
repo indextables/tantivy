@@ -4,18 +4,19 @@ use crate::indexer::path_to_unordered_id::PathToUnorderedId;
 
 /// IndexingContext contains all of the transient memory arenas
 /// required for building the inverted index.
-pub(crate) struct IndexingContext {
+pub struct IndexingContext {
     /// The term index is an adhoc hashmap,
     /// itself backed by a dedicated memory arena.
-    pub term_index: ArenaHashMap,
+    pub(crate) term_index: ArenaHashMap,
     /// Arena is a memory arena that stores posting lists / term frequencies / positions.
-    pub arena: MemoryArena,
+    pub(crate) arena: MemoryArena,
+    /// Assigns an id to each JSON path, in the order the paths are first seen.
     pub path_to_unordered_id: PathToUnorderedId,
 }
 
 impl IndexingContext {
     /// Create a new IndexingContext given the size of the term hash map.
-    pub(crate) fn new(table_size: usize) -> IndexingContext {
+    pub fn new(table_size: usize) -> IndexingContext {
         let term_index = ArenaHashMap::with_capacity(table_size);
         IndexingContext {
             arena: MemoryArena::default(),

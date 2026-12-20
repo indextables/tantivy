@@ -24,12 +24,15 @@ mod term_info;
 pub(crate) use loaded_postings::LoadedPostings;
 pub(crate) use merger::{next_mapped_doc, PostingsMerger};
 pub(crate) use stacker::compute_table_memory_size;
+/// The address of a term's recorder in an [`IndexingContext`].
+pub use stacker::Addr;
 
 pub use self::block_segment_postings::BlockSegmentPostings;
-pub(crate) use self::indexing_context::IndexingContext;
+pub use self::indexing_context::IndexingContext;
 pub(crate) use self::per_field_postings_writer::PerFieldPostingsWriter;
 pub use self::postings::Postings;
-pub(crate) use self::postings_writer::{serialize_postings, IndexingPosition, PostingsWriter};
+pub(crate) use self::postings_writer::serialize_postings;
+pub use self::postings_writer::{IndexingPosition, PostingsWriter};
 pub use self::segment_postings::SegmentPostings;
 pub use self::serializer::{FieldSerializer, InvertedIndexSerializer};
 pub(crate) use self::skip::{BlockInfo, SkipReader, POSITION_SKIP_ENTRY_LEN};

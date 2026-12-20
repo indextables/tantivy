@@ -13,7 +13,7 @@ use crate::schema::Field;
 /// We serialize the field, because we index everything in a single
 /// global term dictionary during indexing.
 #[derive(Clone)]
-pub(crate) struct IndexingTerm<B = Vec<u8>>(B)
+pub struct IndexingTerm<B = Vec<u8>>(B)
 where B: AsRef<[u8]>;
 
 /// The number of bytes used as metadata by `Term`.
@@ -31,7 +31,7 @@ impl IndexingTerm {
     /// Use `clear_with_field_and_type` in that case.
     ///
     /// Sets field and the type.
-    pub(crate) fn set_field(&mut self, field: Field) {
+    pub fn set_field(&mut self, field: Field) {
         assert!(self.is_empty());
         self.0[0..4].clone_from_slice(field.field_id().to_be_bytes().as_ref());
     }

@@ -1,17 +1,16 @@
 use fnv::FnvHashMap;
 
-/// `Field` is represented by an unsigned 32-bit integer type.
-/// The schema holds the mapping between field names and `Field` objects.
+/// The rank of a JSON path in the lexical order of the paths of a [`PathToUnorderedId`].
 #[derive(Copy, Default, Clone, Debug, PartialEq, PartialOrd, Eq, Ord, Hash)]
 pub struct OrderedPathId(u32);
 
 impl OrderedPathId {
-    /// Create a new field object for the given PathId.
+    /// Creates an `OrderedPathId` from a rank.
     pub const fn from_ordered_id(field_id: u32) -> OrderedPathId {
         OrderedPathId(field_id)
     }
 
-    /// Returns a u32 identifying uniquely a path within a schema.
+    /// Returns the rank of the path.
     pub const fn path_id(self) -> u32 {
         self.0
     }
@@ -22,14 +21,16 @@ impl From<u32> for OrderedPathId {
     }
 }
 
+/// Maps each JSON path to an id. Ids are allocated from 0 in the order the paths are first seen.
 #[derive(Default)]
-pub(crate) struct PathToUnorderedId {
+pub struct PathToUnorderedId {
     map: FnvHashMap<String, u32>,
 }
 
 impl PathToUnorderedId {
+    /// Returns the id of `path`, allocating the next id if the path is new.
     #[inline]
-    pub(crate) fn get_or_allocate_unordered_id(&mut self, path: &str) -> u32 {
+    pub fn get_or_allocate_unordered_id(&mut self, path: &str) -> u32 {
         if let Some(id) = self.map.get(path) {
             return *id;
         }
@@ -46,7 +47,7 @@ impl PathToUnorderedId {
     /// Returns ids which reflect the lexical order of the paths.
     ///
     /// The returned vec can be indexed with the unordered id to get the ordered id.
-    pub(crate) fn unordered_id_to_ordered_id(&self) -> Vec<OrderedPathId> {
+    pub fn unordered_id_to_ordered_id(&self) -> Vec<OrderedPathId> {
         let mut sorted_ids: Vec<(&str, &u32)> =
             self.map.iter().map(|(k, v)| (k.as_str(), v)).collect();
         sorted_ids.sort_unstable_by_key(|(path, _)| *path);
@@ -58,7 +59,7 @@ impl PathToUnorderedId {
     }
 
     /// Returns the paths so they can be queried by the ordered id (which is the index).
-    pub(crate) fn ordered_id_to_path(&self) -> Vec<&str> {
+    pub fn ordered_id_to_path(&self) -> Vec<&str> {
         let mut paths = self.map.keys().map(String::as_str).collect::<Vec<_>>();
         paths.sort_unstable();
         paths

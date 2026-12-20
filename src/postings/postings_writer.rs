@@ -97,9 +97,13 @@ pub(crate) fn serialize_postings(
     Ok(())
 }
 
+/// The position reached while indexing the successive texts of one field, or of one JSON path, of
+/// a document.
 #[derive(Default, Debug)]
-pub(crate) struct IndexingPosition {
+pub struct IndexingPosition {
+    /// The number of tokens indexed so far.
     pub num_tokens: u32,
+    /// The position from which the next text is indexed.
     pub end_position: u32,
 }
 
@@ -107,7 +111,7 @@ pub(crate) struct IndexingPosition {
 /// and building a `Segment` in anonymous memory.
 ///
 /// `PostingsWriter` writes in a `MemoryArena`.
-pub(crate) trait PostingsWriter: Send + Sync {
+pub trait PostingsWriter: Send + Sync {
     /// Record that a document contains a term at a given position.
     ///
     /// * doc  - the document id
@@ -164,6 +168,7 @@ pub(crate) trait PostingsWriter: Send + Sync {
         term_buffer.truncate_value_bytes(end_of_path_idx);
     }
 
+    /// Returns the number of tokens recorded over all documents.
     fn total_num_tokens(&self) -> u64;
 }
 
