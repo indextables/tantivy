@@ -224,6 +224,87 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A document matches a phrase with slop whatever the frequencies of the terms are, in a text
+    /// and in a JSON field, scored or not.
+    #[test]
+    pub fn test_phrase_slop_does_not_depend_on_other_documents() -> crate::Result<()> {
+        use crate::collector::DocSetCollector;
+        let words = ["error", "connecting", "to", "remote", "host"];
+        // Every order of the words from the rarest to the most frequent.
+        let mut orders: Vec<Vec<&str>> = vec![Vec::new()];
+        for word in words {
+            orders = orders
+                .iter()
+                .flat_map(|order| {
+                    (0..=order.len()).map(move |at| {
+                        let mut longer = order.clone();
+                        longer.insert(at, word);
+                        longer
+                    })
+                })
+                .collect();
+        }
+        assert_eq!(orders.len(), 120);
+        for order in orders {
+            let mut schema_builder = Schema::builder();
+            let text = schema_builder.add_text_field("text", TEXT);
+            let json = schema_builder.add_json_field("json", TEXT);
+            let index = Index::create_in_ram(schema_builder.build());
+            let mut writer: IndexWriter = index.writer_for_tests()?;
+            let matching = [
+                "error connecting to the remote host",
+                "error while connecting to remote host",
+            ];
+            let other = ["error while connecting to the remote host"];
+            let peers = order
+                .iter()
+                .enumerate()
+                .flat_map(|(count, word)| std::iter::repeat_n(*word, count));
+            for line in matching.into_iter().chain(other).chain(peers) {
+                writer.add_document(doc!(text=>line, json=>json!({"a": {"msg": line}})))?;
+            }
+            writer.commit()?;
+            let searcher = index.reader()?.searcher();
+            let terms = |path: Option<&str>| -> Vec<Term> {
+                words
+                    .iter()
+                    .map(|word| match path {
+                        None => Term::from_field_text(text, word),
+                        Some(path) => {
+                            let mut term = Term::from_field_json_path(json, path, false);
+                            term.append_type_and_str(word);
+                            term
+                        }
+                    })
+                    .collect()
+            };
+            for path in [None, Some("a.msg")] {
+                let mut query = PhraseQuery::new(terms(path));
+                query.set_slop(1);
+                let docs = searcher.search(&query, &DocSetCollector)?;
+                let mut docs: Vec<DocId> = docs.into_iter().map(|doc| doc.doc_id).collect();
+                docs.sort_unstable();
+                assert_eq!(docs, [0, 1], "{path:?} {order:?}");
+                let scored = searcher.search(&query, &TEST_COLLECTOR_WITH_SCORE)?;
+                assert_eq!(scored.docs().len(), 2, "{path:?} {order:?}, scored");
+            }
+        }
+        Ok(())
+    }
+
+    /// A term that repeats in the phrase needs an occurrence of its own each time.
+    #[test]
+    pub fn test_phrase_slop_repeated_term() -> crate::Result<()> {
+        let index = create_index(&["ab", "x ab y", "ab ab", "ab x ab"])?;
+        assert_eq!(test_query(1, &index, vec!["ab", "ab"]).len(), 2);
+        assert_eq!(test_query(2, &index, vec!["ab", "ab", "ab"]).len(), 0);
+        let index = create_index(&["new york", "new york old york", "new york is new york"])?;
+        let phrase = vec!["new", "york", "new", "york"];
+        assert_eq!(test_query(1, &index, phrase.clone()).len(), 1);
+        assert_eq!(test_query(3, &index, phrase).len(), 1);
+        Ok(())
+    }
+
     #[test]
     pub fn test_phrase_score_with_slop_size() -> crate::Result<()> {
         let index = create_index(&["a b e c", "a e e e c", "a e e e e c"])?;

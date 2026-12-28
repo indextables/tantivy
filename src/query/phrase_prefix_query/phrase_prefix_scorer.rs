@@ -136,6 +136,7 @@ impl<TPostings: Postings> PhrasePrefixScorer<TPostings> {
         let phrase_scorer = if term_postings.len() > 1 {
             PhraseKind::MultiPrefix(PhraseScorer::new_with_offset(
                 term_postings,
+                None,
                 similarity_weight_opt,
                 fieldnorm_reader,
                 0,

@@ -78,6 +78,10 @@ impl PhraseQuery {
     /// As a result slop works in both directions, so the order of the terms may changed as long as
     /// they respect the slop.
     ///
+    /// Whether a document matches depends on its own text alone: not on the other documents of its
+    /// segment, nor on how frequent the terms are. A term that repeats in the phrase needs an
+    /// occurrence of its own each time.
+    ///
     /// By default the slop is 0 meaning query terms need to be adjacent.
     pub fn set_slop(&mut self, value: u32) {
         self.slop = value;

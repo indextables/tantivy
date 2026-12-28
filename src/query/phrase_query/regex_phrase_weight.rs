@@ -67,6 +67,9 @@ impl RegexPhraseWeight {
         let mut posting_lists = Vec::new();
         let inverted_index = reader.inverted_index(self.field)?;
         let mut num_terms = 0;
+        // Patterns that expand to the same terms are one word that the phrase repeats.
+        let mut expansions: Vec<Vec<TermInfo>> = Vec::new();
+        let mut words = Vec::new();
         for &(offset, ref regex) in &self.phrase_terms {
             let automaton: AutomatonWeight<Regex> =
                 AutomatonWeight::new(self.field, Arc::clone(regex));
@@ -84,13 +87,23 @@ impl RegexPhraseWeight {
             let union = Self::get_union_from_term_infos(&term_infos, reader, &inverted_index)?;
 
             posting_lists.push((offset, union));
+            if self.slop > 0 {
+                let known = expansions.iter().position(|known| *known == term_infos);
+                words.push(known.unwrap_or(expansions.len()));
+                if known.is_none() {
+                    expansions.push(term_infos);
+                }
+            }
         }
 
-        Ok(Some(PhraseScorer::new(
+        Ok(Some(PhraseScorer::new_with_offset(
             posting_lists,
+            (self.slop > 0).then_some(words),
             similarity_weight_opt,
             fieldnorm_reader,
             self.slop,
+            0,
+            None,
         )))
     }
 

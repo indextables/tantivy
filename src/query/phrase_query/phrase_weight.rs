@@ -1,3 +1,5 @@
+use rustc_hash::FxHashMap;
+
 use super::PhraseScorer;
 use crate::docset::SeekDangerResult;
 use crate::fieldnorm::FieldNormReader;
@@ -84,8 +86,18 @@ impl PhraseWeight {
             };
             term_postings_list.push((offset, postings));
         }
+        // Only a phrase with a slop needs to know which of its terms repeat.
+        let words = (self.slop > 0).then(|| {
+            let mut words: FxHashMap<&Term, usize> = FxHashMap::default();
+            self.phrase_terms
+                .iter()
+                .enumerate()
+                .map(|(ord, (_, term))| *words.entry(term).or_insert(ord))
+                .collect()
+        });
         Ok(Some(PhraseScorer::new_danger(
             term_postings_list,
+            words,
             similarity_weight_opt,
             fieldnorm_reader,
             self.slop,
