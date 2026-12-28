@@ -110,7 +110,7 @@ impl<T: Send + Sync + PartialOrd + Copy + Debug + 'static> RangeDocSet<T> {
     /// check if the distance between the seek calls is large
     fn is_last_seek_distance_large(&self, new_seek: DocId) -> bool {
         if let Some(last_seek_pos) = self.last_seek_pos_opt {
-            (new_seek - last_seek_pos) >= 128
+            new_seek.saturating_sub(last_seek_pos) >= 128
         } else {
             true
         }
@@ -318,6 +318,15 @@ mod tests {
         // After a miss we may be in an invalid state; another seek_danger recovers it.
         assert_eq!(docset.seek_danger(12), SeekDangerResult::Found);
         assert_eq!(docset.doc(), 12);
+    }
+
+    /// A docset that only excludes documents can be asked about an earlier one than before.
+    #[test]
+    fn seek_danger_before_the_last_seek_does_not_overflow() {
+        let mut docset = range_docset(0..=0, 1_000, |i| vec![(i % 2) as u64]);
+        assert_eq!(docset.seek_danger(501), SeekDangerResult::SeekLowerBound(502));
+        assert_eq!(docset.seek_danger(500), SeekDangerResult::Found);
+        assert_eq!(docset.advance(), 502);
     }
 
     #[test]
