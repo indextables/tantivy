@@ -17,6 +17,10 @@ pub struct BlockReader {
     /// the ordinal of its first term; consecutive blocks merged into one slice stay
     /// contiguous, so counting within a slice remains correct.
     pending_first_ordinal: Option<u64>,
+    /// The decompressor of every block read, made with the first compressed one: creating it
+    /// costs several times what decompressing a block does.
+    #[cfg(feature = "zstd-compression")]
+    decompressor: Option<Decompressor<'static>>,
 }
 
 impl BlockReader {
@@ -27,6 +31,8 @@ impl BlockReader {
             next_readers: Vec::new().into_iter(),
             offset: 0,
             pending_first_ordinal: None,
+            #[cfg(feature = "zstd-compression")]
+            decompressor: None,
         }
     }
 
@@ -43,6 +49,8 @@ impl BlockReader {
             next_readers,
             offset: 0,
             pending_first_ordinal: Some(first_ordinal),
+            #[cfg(feature = "zstd-compression")]
+            decompressor: None,
         }
     }
 
@@ -110,8 +118,11 @@ impl BlockReader {
                     let required_capacity =
                         Decompressor::upper_bound(&self.reader[..block_len]).unwrap_or(1024 * 1024);
                     self.buffer.reserve(required_capacity);
-                    Decompressor::new()?
-                        .decompress_to_buffer(&self.reader[..block_len], &mut self.buffer)?;
+                    let decompressor = match &mut self.decompressor {
+                        Some(decompressor) => decompressor,
+                        none => none.insert(Decompressor::new()?),
+                    };
+                    decompressor.decompress_to_buffer(&self.reader[..block_len], &mut self.buffer)?;
 
                     self.reader.advance(block_len);
                 }
