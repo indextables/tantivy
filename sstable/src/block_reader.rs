@@ -122,9 +122,13 @@ impl BlockReader {
                         Some(decompressor) => decompressor,
                         none => none.insert(Decompressor::new()?),
                     };
-                    decompressor.decompress_to_buffer(&self.reader[..block_len], &mut self.buffer)?;
+                    let decoded =
+                        decompressor.decompress_to_buffer(&self.reader[..block_len], &mut self.buffer);
 
+                    // The frame boundary was checked above. A bad payload must not
+                    // leave the reader parsing that payload as the next block header.
                     self.reader.advance(block_len);
+                    decoded?;
                 }
 
                 if cfg!(not(feature = "zstd-compression")) {
@@ -176,5 +180,33 @@ impl io::Read for BlockReader {
         self.buffer().read_exact(buf)?;
         self.advance(buf.len());
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "zstd-compression"))]
+mod recovery_tests {
+    use super::*;
+
+    fn compressed_block(out: &mut Vec<u8>, payload: &[u8]) {
+        out.extend_from_slice(&u32::try_from(payload.len() + 1).unwrap().to_le_bytes());
+        out.push(1);
+        out.extend_from_slice(payload);
+    }
+
+    #[test]
+    fn a_bad_compressed_block_leaves_the_following_block_readable() {
+        let first = b"first".repeat(900);
+        let last = b"last".repeat(1_100);
+        let mut bytes = Vec::new();
+        compressed_block(&mut bytes, &zstd::bulk::compress(&first, 1).unwrap());
+        compressed_block(&mut bytes, b"broken frame");
+        compressed_block(&mut bytes, &zstd::bulk::compress(&last, 1).unwrap());
+        let mut reader = BlockReader::new(OwnedBytes::new(bytes));
+        assert!(reader.read_block().unwrap());
+        assert_eq!(reader.buffer(), first);
+        assert!(reader.read_block().is_err());
+        assert!(reader.read_block().unwrap());
+        assert_eq!(reader.buffer(), last);
+        assert!(!reader.read_block().unwrap());
     }
 }
