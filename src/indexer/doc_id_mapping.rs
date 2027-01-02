@@ -72,7 +72,10 @@ impl SegmentDocIdMapping {
     /// In the returned `DocAddress`, the `segment_ord` is the ordinal of targeted segment
     /// in the list of merged segments.
     pub(crate) fn iter_old_doc_addrs(&self) -> impl Iterator<Item = DocAddress> + '_ {
-        debug_assert!(!self.stacked);
+        assert!(
+            !self.stacked,
+            "the documents of stacked segments have no address map to iterate"
+        );
         self.new_doc_id_to_old_doc_addr.iter().copied()
     }
 

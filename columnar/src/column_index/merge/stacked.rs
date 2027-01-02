@@ -120,7 +120,10 @@ fn get_num_values_iterator<'a>(
                     *previous_start_offset = current_start_offset;
                     Some(num_vals)
                 })
-                .skip(1),
+                .skip(1)
+                // The offsets of format 1 have an entry for each row, those of a merged column
+                // one for each row with a value.
+                .filter(|&num_vals| num_vals > 0),
         ),
     }
 }
@@ -155,6 +158,24 @@ impl Iterable<u32> for StackedStartOffsets<'_> {
                     None,
                 ),
                 ColumnIndex::Optional(index) => (index.num_non_nulls(), None),
+                ColumnIndex::Multivalued(MultiValueIndex::MultiValueIndexV1(_)) => {
+                    // Format 1 has an offset for each row, rows without a value included.
+                    let counts = get_num_values_iterator(index, 0);
+                    let mut len = 0;
+                    for num_vals in counts {
+                        total += num_vals;
+                        buffer[len] = total;
+                        len += 1;
+                        if len == ITERABLE_BLOCK_LEN {
+                            sink(&buffer)?;
+                            len = 0;
+                        }
+                    }
+                    if len > 0 {
+                        sink(&buffer[..len])?;
+                    }
+                    continue;
+                }
                 ColumnIndex::Multivalued(index) => {
                     let offsets = index.get_start_index_column();
                     (offsets.num_vals() - 1, Some((offsets, offsets.get_val(0))))
@@ -265,6 +286,10 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(blocks.into_iter().eq(offsets.boxed_iter()));
+        assert!(blocks.iter().copied().eq(offsets.boxed_iter()));
+        // One offset for each row with a value: the rows without one of a format 1 column have none.
+        let with_values = stack_doc_ids_with_values(&indexes, &order);
+        assert_eq!(blocks.len(), with_values.non_null_row_ids.boxed_iter().count() + 1);
+        assert_eq!(blocks[blocks.len() - 4..], [blocks[blocks.len() - 4], blocks[blocks.len() - 4] + 2, blocks[blocks.len() - 4] + 4, blocks[blocks.len() - 4] + 7]);
     }
 }
