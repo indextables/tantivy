@@ -342,6 +342,60 @@ pub struct ReadOnlyBitSet {
     max_value: u32,
 }
 
+/// A serialized bitset with a cumulative population count per word.
+pub struct RankedBitSet {
+    bitset: ReadOnlyBitSet,
+    prefix: Vec<u32>,
+}
+
+impl RankedBitSet {
+    /// Indexes the words of `bitset` for constant-time rank queries.
+    pub fn new(bitset: ReadOnlyBitSet) -> Self {
+        let mut prefix = Vec::with_capacity(bitset.data.len() / 8);
+        let mut count = 0;
+        for word in bitset.iter_tinysets() {
+            prefix.push(count);
+            count += word.len();
+        }
+        Self { bitset, prefix }
+    }
+
+    /// Returns the zero-based rank of a set bit, or `None` for a clear bit.
+    #[inline]
+    pub fn rank(&self, value: u32) -> Option<u32> {
+        let index = value as usize / 64;
+        let bytes = self.bitset.data.as_chunks::<8>().0[index];
+        let word = u64::from_le_bytes(bytes);
+        let bit = 1u64 << (value % 64);
+        (word & bit != 0).then(|| self.prefix[index] + (word & (bit - 1)).count_ones())
+    }
+}
+
+#[cfg(test)]
+mod ranked_tests {
+    use super::*;
+
+    #[test]
+    fn ranks_across_empty_words_and_partial_final_words() {
+        let mut set = BitSet::with_max_value(193);
+        let live = [0, 63, 64, 127, 192];
+        for row in live {
+            set.insert(row);
+        }
+        let mut bytes = Vec::new();
+        set.serialize(&mut bytes).unwrap();
+        let ranked = RankedBitSet::new(ReadOnlyBitSet::open(OwnedBytes::new(bytes)));
+        for row in 0..193 {
+            assert_eq!(
+                ranked.rank(row),
+                live.iter()
+                    .position(|&bit| bit == row)
+                    .map(|rank| rank as u32)
+            );
+        }
+    }
+}
+
 pub fn intersect_bitsets(left: &ReadOnlyBitSet, other: &ReadOnlyBitSet) -> ReadOnlyBitSet {
     assert_eq!(left.max_value(), other.max_value());
     assert_eq!(left.data.len(), other.data.len());
@@ -365,6 +419,13 @@ impl ReadOnlyBitSet {
         assert_eq!(data.len() % 8, 0);
         let max_value: u32 = u32::from_le_bytes(max_value_data.as_ref().try_into().unwrap());
         ReadOnlyBitSet { data, max_value }
+    }
+
+    #[inline]
+    pub fn tinyset(&self, bucket: u32) -> TinySet {
+        TinySet(u64::from_le_bytes(
+            self.data.as_chunks::<8>().0[bucket as usize],
+        ))
     }
 
     /// Number of elements in the bitset.

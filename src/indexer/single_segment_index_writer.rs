@@ -31,6 +31,16 @@ impl<D: Document> SingleSegmentIndexWriter<D> {
         self.segment_writer.mem_usage()
     }
 
+    /// See [`SegmentWriter::most_values_in_a_fast_column`].
+    pub fn most_values_in_a_fast_column(&self) -> usize {
+        self.segment_writer.most_values_in_a_fast_column()
+    }
+
+    /// See [`SegmentWriter::num_terms`].
+    pub fn num_terms(&self) -> usize {
+        self.segment_writer.num_terms()
+    }
+
     pub fn add_document(&mut self, document: D) -> crate::Result<()> {
         let opstamp = self.opstamp;
         self.opstamp += 1;

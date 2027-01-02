@@ -23,7 +23,9 @@ pub trait Iterable<T = u64> {
     /// takes at most [`MAX_STAGING_BYTES`]; for a larger `T`, it hands out one value at a
     /// time. It allocates nothing beyond what `boxed_iter` allocates.
     fn try_for_each_block(&self, sink: &mut dyn FnMut(&[T]) -> io::Result<()>) -> io::Result<()>
-    where T: Copy {
+    where
+        T: Copy,
+    {
         let iter = self.boxed_iter();
         if size_of::<T>().saturating_mul(ITERABLE_BLOCK_LEN) <= MAX_STAGING_BYTES {
             for_each_block_staged(iter, sink)
@@ -87,7 +89,9 @@ impl<T: Copy> Iterable<T> for &[T] {
     }
 
     fn try_for_each_block(&self, sink: &mut dyn FnMut(&[T]) -> io::Result<()>) -> io::Result<()>
-    where T: Copy {
+    where
+        T: Copy,
+    {
         if self.is_empty() {
             return Ok(());
         }
@@ -96,7 +100,8 @@ impl<T: Copy> Iterable<T> for &[T] {
 }
 
 impl<T: Copy> Iterable<T> for Range<T>
-where Range<T>: Iterator<Item = T>
+where
+    Range<T>: Iterator<Item = T>,
 {
     fn boxed_iter(&self) -> Box<dyn Iterator<Item = T> + '_> {
         Box::new(self.clone())
@@ -163,6 +168,24 @@ impl<T: Copy + PartialOrd + 'static> BlockFiller<T> {
         Ok(())
     }
 
+    pub(crate) fn push_values(
+        &mut self,
+        mut values: &[T],
+        sink: &mut dyn FnMut(&[T]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        while !values.is_empty() {
+            let len = values.len().min(ITERABLE_BLOCK_LEN - self.len);
+            self.buffer[self.len..self.len + len].copy_from_slice(&values[..len]);
+            self.len += len;
+            values = &values[len..];
+            if self.len == ITERABLE_BLOCK_LEN {
+                sink(&self.buffer)?;
+                self.len = 0;
+            }
+        }
+        Ok(())
+    }
+
     /// Hands the last, partial block to `sink`.
     pub(crate) fn finish(self, sink: &mut dyn FnMut(&[T]) -> io::Result<()>) -> io::Result<()> {
         if self.len > 0 {
@@ -214,7 +237,10 @@ mod tests {
             };
             let (vals, lens) = blocks(&source);
             assert_eq!(vals, source.boxed_iter().collect::<Vec<_>>());
-            assert!(lens.iter().all(|&block_len| block_len <= ITERABLE_BLOCK_LEN));
+            assert!(
+                lens.iter()
+                    .all(|&block_len| block_len <= ITERABLE_BLOCK_LEN)
+            );
             assert_eq!(lens.len(), len.div_ceil(ITERABLE_BLOCK_LEN));
         }
         // 16-byte values still fit the staging bound.

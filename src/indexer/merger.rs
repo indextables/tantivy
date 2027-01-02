@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use columnar::{compute_merged_term_ord_mapping, BytesColumn, Column};
+use columnar::{BytesColumn, Column, compute_merged_term_ord_mapping};
 use common::ReadOnlyBitSet;
 use itertools::Itertools;
 
 use crate::fastfield::{AliveBitSet, FastFieldNotAvailableError};
-use crate::index::{builtin_plugins, Segment, SegmentReader};
+use crate::index::{Segment, SegmentReader, builtin_plugins};
 use crate::indexer::doc_id_mapping::{MappingType, SegmentDocIdMapping};
 use crate::plugin::{PluginMergeContext, SegmentPlugin};
 use crate::schema::{Schema, Type};
@@ -434,11 +434,7 @@ impl IndexMerger {
                         // DESC.
                         let val1 = a.2.first(a.0);
                         let val2 = b.2.first(b.0);
-                        if asc {
-                            val1 < val2
-                        } else {
-                            val1 > val2
-                        }
+                        if asc { val1 < val2 } else { val1 > val2 }
                     },
                     &mut sorted_doc_ids,
                 );
@@ -449,11 +445,7 @@ impl IndexMerger {
                     |a, b| {
                         let val1 = a.2.remapped_term_ord(a.0);
                         let val2 = b.2.remapped_term_ord(b.0);
-                        if asc {
-                            val1 < val2
-                        } else {
-                            val1 > val2
-                        }
+                        if asc { val1 < val2 } else { val1 > val2 }
                     },
                     &mut sorted_doc_ids,
                 );
@@ -517,7 +509,14 @@ impl IndexMerger {
                 self.generate_doc_id_mapping_with_sort_by_field(sort_by_field)?
             }
         } else {
-            self.get_doc_id_from_concatenated_data()?
+            SegmentDocIdMapping::stacked(
+                self.readers
+                    .iter()
+                    .map(|reader| u64::from(reader.max_doc()))
+                    .sum(),
+                self.max_doc,
+                self.collect_alive_bitsets(),
+            )
         };
 
         // Merge plugins in write order (matching `Index::all_plugins`):
@@ -555,13 +554,13 @@ mod tests {
     use crate::indexer::NoMergePolicy;
     use crate::query::{AllQuery, BooleanQuery, EnableScoring, Scorer, TermQuery};
     use crate::schema::{
-        Facet, FacetOptions, IndexRecordOption, NumericOptions, TantivyDocument, Term,
-        TextFieldIndexing, Value, INDEXED, TEXT,
+        Facet, FacetOptions, INDEXED, IndexRecordOption, NumericOptions, TEXT, TantivyDocument,
+        Term, TextFieldIndexing, Value,
     };
     use crate::time::OffsetDateTime;
     use crate::{
-        assert_nearly_equals, schema, DateTime, DocAddress, DocId, DocSet, IndexSettings,
-        IndexSortByField, IndexWriter, Order, Searcher,
+        DateTime, DocAddress, DocId, DocSet, IndexSettings, IndexSortByField, IndexWriter, Order,
+        Searcher, assert_nearly_equals, schema,
     };
 
     #[test]
@@ -1135,8 +1134,8 @@ mod tests {
                 index_doc(&mut index_writer, &["/top/e"], &mut 10);
                 index_writer.commit().expect("committed");
                 index_doc(&mut index_writer, &["/top/a"], &mut 5); // 5 is between 0 - 10 so the
-                                                                   // segments don' have disjunct
-                                                                   // ranges
+            // segments don' have disjunct
+            // ranges
             } else {
                 index_doc(&mut index_writer, &["/top/d"], &mut int_val);
                 index_doc(&mut index_writer, &["/top/e"], &mut int_val);

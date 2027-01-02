@@ -49,7 +49,7 @@ pub use columnar::{
     BaseDirectoryStream, CURRENT_VERSION, ColumnType, ColumnarFooter, ColumnarReader,
     ColumnarSerializer, ColumnarWriter, DictionaryValues, HasAssociatedColumnType, MergeRowOrder,
     ShuffleMergeOrder, StackMergeOrder, StrColumnCodec, Version, compute_merged_term_ord_mapping,
-    merge_columnar,
+    merge_columnar, merge_columnar_with_deletes,
 };
 pub use scratch::{ScratchBudget, ScratchOwner};
 use sstable::VoidSSTable;

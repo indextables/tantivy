@@ -12,15 +12,15 @@ use columnar::{
 use common::TerminatingWrite;
 use measure_time::debug_time;
 
+use crate::Segment;
 use crate::directory::{Directory, WritePtr};
 use crate::fastfield::{FastFieldReaders, FastFieldsWriter};
 use crate::index::{SegmentComponent, SegmentReader};
 use crate::indexer::doc_id_mapping::{DocIdMapping, MappingType, SegmentDocIdMapping};
 use crate::plugin::{PluginMergeContext, PluginWriter, PluginWriterContext, SegmentPlugin};
 use crate::schema::document::Document;
-use crate::schema::{value_type_to_column_type, Schema};
+use crate::schema::{Schema, value_type_to_column_type};
 use crate::space_usage::{ComponentSpaceUsage, FAST_FIELDS};
-use crate::Segment;
 
 /// Built-in segment plugin that stores and merges fast-field columns.
 pub struct FastFieldsPlugin;
@@ -49,16 +49,18 @@ impl SegmentPlugin for FastFieldsPlugin {
             .map(|reader| reader.fast_fields().columnar())
             .collect();
 
-        // Clone the doc_id_mapping since convert_to_merge_order consumes it by value
-        let doc_id_mapping = ctx.doc_id_mapping.clone();
-        let merge_row_order = convert_to_merge_order(&columnars[..], doc_id_mapping);
-
-        columnar::merge_columnar(
-            &columnars[..],
-            &required_columns,
-            merge_row_order,
-            &mut fast_field_wrt,
-        )?;
+        let mapping = ctx.doc_id_mapping;
+        if mapping.stacked && mapping.mapping_type() == MappingType::StackedWithDeletes {
+            columnar::merge_columnar_with_deletes(
+                &columnars,
+                &required_columns,
+                mapping.alive_bitsets.clone(),
+                &mut fast_field_wrt,
+            )?;
+        } else {
+            let order = convert_to_merge_order(&columnars, mapping.clone());
+            columnar::merge_columnar(&columnars, &required_columns, order, &mut fast_field_wrt)?;
+        }
 
         fast_field_wrt.terminate()?;
         Ok(())

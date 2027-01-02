@@ -15,7 +15,8 @@ pub use format_version::{CURRENT_VERSION, Version};
 pub(crate) use merge::ColumnTypeCategory;
 pub use merge::{
     MergeRowOrder, ShuffleMergeOrder, StackMergeOrder, compute_merged_term_ord_mapping,
-    merge_columnar,
+    merge_columnar, merge_columnar_with_deletes,
 };
+pub(crate) use merge::{SegmentLiveRows, SegmentWords};
 pub use reader::ColumnarReader;
 pub use writer::{ColumnarSerializer, ColumnarWriter, DictionaryValues};

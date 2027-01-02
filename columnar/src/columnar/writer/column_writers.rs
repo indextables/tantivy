@@ -33,6 +33,8 @@ pub struct ColumnWriter {
     last_doc_opt: Option<u32>,
     // Buffer containing the serialized values.
     values: ExpUnrolledLinkedList,
+    // Number of values recorded, over all documents.
+    num_values: u32,
 }
 
 impl ColumnWriter {
@@ -92,6 +94,12 @@ impl ColumnWriter {
             }
         }
         self.write_symbol(ColumnOperation::Value(value), arena);
+        self.num_values = self.num_values.saturating_add(1);
+    }
+
+    /// The number of values recorded, over all documents.
+    pub(crate) fn num_values(&self) -> u32 {
+        self.num_values
     }
 
     /// Returns true if no value has been recorded yet.
@@ -222,6 +230,10 @@ impl NumericalColumnWriter {
 
     pub fn cardinality(&self, num_docs: RowId) -> Cardinality {
         self.column_writer.get_cardinality(num_docs)
+    }
+
+    pub(crate) fn num_values(&self) -> u32 {
+        self.column_writer.num_values()
     }
 
     pub fn record_numerical_value(

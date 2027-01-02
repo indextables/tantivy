@@ -69,6 +69,8 @@ pub struct ColumnarWriter {
     // `Str` and `Bytes` columns recorded whole, from a sorted dictionary and row ordinals.
     dictionary_columns: Vec<DictionaryColumn>,
     buffers: SpareBuffers,
+    // The largest number of values recorded in one column.
+    most_values: u32,
 }
 
 /// A `Str` or `Bytes` column recorded with [`ColumnarWriter::record_dictionary_column`].
@@ -113,6 +115,16 @@ impl ColumnarWriter {
     /// The ordinal standing for a row without a value in
     /// [`ColumnarWriter::record_dictionary_column`].
     pub const NULL_ORDINAL: u32 = u32::MAX;
+
+    /// The largest number of values one column recorded value by value holds so far.
+    /// [`ColumnarWriter::serialize`] gathers one such column at a time as `u64`, in a vector of
+    /// exactly this many: 8 bytes a value beside [`ColumnarWriter::mem_usage`], held from the
+    /// call until the writer is dropped. A column recorded whole with
+    /// [`ColumnarWriter::record_dictionary_column`] is written from its ordinals and does not
+    /// count.
+    pub fn most_values_in_a_column(&self) -> usize {
+        self.most_values as usize
+    }
 
     pub fn mem_usage(&self) -> usize {
         self.arena.mem_usage()
@@ -397,42 +409,52 @@ impl ColumnarWriter {
         numerical_value: T,
     ) {
         let (hash_map, arena) = (&mut self.numerical_field_hash_map, &mut self.arena);
+        let mut num_values = 0u32;
         hash_map.mutate_or_create(
             column_name.as_bytes(),
             |column_opt: Option<NumericalColumnWriter>| {
                 let mut column: NumericalColumnWriter = column_opt.unwrap_or_default();
                 column.record_numerical_value(doc, numerical_value.into(), arena);
+                num_values = column.num_values();
                 column
             },
         );
+        self.most_values = self.most_values.max(num_values);
     }
 
     pub fn record_ip_addr(&mut self, doc: RowId, column_name: &str, ip_addr: Ipv6Addr) {
         let (hash_map, arena) = (&mut self.ip_addr_field_hash_map, &mut self.arena);
+        let mut num_values = 0u32;
         hash_map.mutate_or_create(
             column_name.as_bytes(),
             |column_opt: Option<ColumnWriter>| {
                 let mut column: ColumnWriter = column_opt.unwrap_or_default();
                 column.record(doc, ip_addr, arena);
+                num_values = column.num_values();
                 column
             },
         );
+        self.most_values = self.most_values.max(num_values);
     }
 
     pub fn record_bool(&mut self, doc: RowId, column_name: &str, val: bool) {
         let (hash_map, arena) = (&mut self.bool_field_hash_map, &mut self.arena);
+        let mut num_values = 0u32;
         hash_map.mutate_or_create(
             column_name.as_bytes(),
             |column_opt: Option<ColumnWriter>| {
                 let mut column: ColumnWriter = column_opt.unwrap_or_default();
                 column.record(doc, val, arena);
+                num_values = column.num_values();
                 column
             },
         );
+        self.most_values = self.most_values.max(num_values);
     }
 
     pub fn record_datetime(&mut self, doc: RowId, column_name: &str, datetime: common::DateTime) {
         let (hash_map, arena) = (&mut self.datetime_field_hash_map, &mut self.arena);
+        let mut num_values = 0u32;
         hash_map.mutate_or_create(
             column_name.as_bytes(),
             |column_opt: Option<ColumnWriter>| {
@@ -442,9 +464,11 @@ impl ColumnarWriter {
                     NumericalValue::I64(datetime.into_timestamp_nanos()),
                     arena,
                 );
+                num_values = column.num_values();
                 column
             },
         );
+        self.most_values = self.most_values.max(num_values);
     }
 
     pub fn record_str(&mut self, doc: RowId, column_name: &str, value: &str) {
@@ -453,6 +477,7 @@ impl ColumnarWriter {
             &mut self.arena,
             &mut self.dictionaries,
         );
+        let mut num_values = 0u32;
         hash_map.mutate_or_create(
             column_name.as_bytes(),
             |column_opt: Option<StrOrBytesColumnWriter>| {
@@ -463,9 +488,11 @@ impl ColumnarWriter {
                     StrOrBytesColumnWriter::with_dictionary_id(dictionary_id)
                 });
                 column.record_bytes(doc, value.as_bytes(), dictionaries, arena);
+                num_values = column.column_writer.num_values();
                 column
             },
         );
+        self.most_values = self.most_values.max(num_values);
     }
 
     pub fn record_bytes(&mut self, doc: RowId, column_name: &str, value: &[u8]) {
@@ -474,6 +501,7 @@ impl ColumnarWriter {
             &mut self.arena,
             &mut self.dictionaries,
         );
+        let mut num_values = 0u32;
         hash_map.mutate_or_create(
             column_name.as_bytes(),
             |column_opt: Option<StrOrBytesColumnWriter>| {
@@ -484,9 +512,11 @@ impl ColumnarWriter {
                     StrOrBytesColumnWriter::with_dictionary_id(dictionary_id)
                 });
                 column.record_bytes(doc, value, dictionaries, arena);
+                num_values = column.column_writer.num_values();
                 column
             },
         );
+        self.most_values = self.most_values.max(num_values);
     }
 
     /// Records a whole `Str` or `Bytes` column at once, from its dictionary of values and the
@@ -651,6 +681,13 @@ impl ColumnarWriter {
     ) -> io::Result<()> {
         self.validate_dictionary_columns(num_docs, old_to_new_row_ids)?;
         let mut serializer = ColumnarSerializer::new(wrt);
+        // One allocation of the largest column's size, not a vector that doubles: growing it
+        // held the old and the new vector at once, up to 24 bytes a value.
+        let most_values = self.most_values_in_a_column();
+        if self.buffers.u64_values.capacity() < most_values {
+            self.buffers.u64_values = Vec::new();
+            self.buffers.u64_values.reserve_exact(most_values);
+        }
 
         let mut columns: Vec<(&[u8], ColumnType, StrColumnCodec, ColumnSource)> = self
             .numerical_field_hash_map
@@ -1429,6 +1466,26 @@ mod tests {
 
     use crate::columnar::writer::column_operation::ColumnOperation;
     use crate::{Cardinality, NumericalValue};
+
+    #[test]
+    fn test_values_are_gathered_in_one_allocation_of_the_largest_column() {
+        let mut writer = crate::ColumnarWriter::default();
+        for row in 0..1_000u32 {
+            writer.record_bool(row, "flag", row % 2 == 0);
+            for value in 0..3u64 {
+                writer.record_numerical(row, "numbers", value);
+            }
+            writer.record_str(row, "word", if row % 3 == 0 { "a" } else { "b" });
+        }
+        writer.record_str(1_000, "word", "c");
+        assert_eq!(writer.most_values_in_a_column(), 3_000);
+        let mut out = Vec::new();
+        writer.serialize(1_001, None, &mut out).unwrap();
+        assert_eq!(writer.buffers.u64_values.capacity(), 3_000);
+        let reader = crate::ColumnarReader::open(out).unwrap();
+        assert_eq!(reader.num_docs(), 1_001);
+        assert_eq!(reader.num_columns(), 3);
+    }
 
     #[test]
     fn test_column_writer_required_simple() {

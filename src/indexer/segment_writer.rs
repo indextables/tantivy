@@ -170,6 +170,20 @@ impl SegmentWriter {
                 .sum::<usize>()
     }
 
+    /// The largest number of values one fast column of the segment holds so far. Writing the
+    /// segment out gathers one column at a time in 8 bytes a value, which
+    /// [`SegmentWriter::mem_usage`] does not count.
+    pub fn most_values_in_a_fast_column(&self) -> usize {
+        self.fast_fields.writer.most_values_in_a_column()
+    }
+
+    /// The distinct terms of the segment so far, over all its fields. Writing the segment out
+    /// sorts them in a vector of 32 bytes a term, which [`SegmentWriter::mem_usage`] does not
+    /// count.
+    pub fn num_terms(&self) -> usize {
+        self.inverted_index.num_terms()
+    }
+
     /// Indexes a new document
     ///
     /// As a user, you should rather use `IndexWriter`'s add_document.

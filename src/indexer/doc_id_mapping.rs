@@ -25,11 +25,30 @@ pub enum MappingType {
 #[derive(Clone)]
 pub struct SegmentDocIdMapping {
     pub(crate) new_doc_id_to_old_doc_addr: Vec<DocAddress>,
+    pub(crate) stacked: bool,
     pub(crate) alive_bitsets: Vec<Option<ReadOnlyBitSet>>,
     mapping_type: MappingType,
 }
 
 impl SegmentDocIdMapping {
+    pub(crate) fn stacked(
+        physical: u64,
+        live: DocId,
+        alive_bitsets: Vec<Option<ReadOnlyBitSet>>,
+    ) -> Self {
+        let mapping_type = if physical != u64::from(live) {
+            MappingType::StackedWithDeletes
+        } else {
+            MappingType::Stacked
+        };
+        Self {
+            new_doc_id_to_old_doc_addr: Vec::new(),
+            stacked: true,
+            mapping_type,
+            alive_bitsets,
+        }
+    }
+
     pub(crate) fn new(
         new_doc_id_to_old_doc_addr: Vec<DocAddress>,
         mapping_type: MappingType,
@@ -37,6 +56,7 @@ impl SegmentDocIdMapping {
     ) -> Self {
         Self {
             new_doc_id_to_old_doc_addr,
+            stacked: false,
             mapping_type,
             alive_bitsets,
         }
@@ -52,6 +72,7 @@ impl SegmentDocIdMapping {
     /// In the returned `DocAddress`, the `segment_ord` is the ordinal of targeted segment
     /// in the list of merged segments.
     pub(crate) fn iter_old_doc_addrs(&self) -> impl Iterator<Item = DocAddress> + '_ {
+        debug_assert!(!self.stacked);
         self.new_doc_id_to_old_doc_addr.iter().copied()
     }
 
@@ -61,7 +82,7 @@ impl SegmentDocIdMapping {
     /// The different segment may present some deletes, in which case it is expressed by skipping a
     /// `DocId`. [(0, 1), (0, 3)] <--- here doc_id=0 and doc_id=1 have been deleted
     ///
-    /// Being trivial is equivalent to having the `new_doc_id_to_old_doc_addr` array sorted.
+    /// The old document addresses are sorted by segment ordinal and document ID.
     ///
     /// This allows for some optimization.
     pub(crate) fn is_trivial(&self) -> bool {
@@ -199,8 +220,8 @@ mod tests_indexsorting {
     use crate::collector::TopDocs;
     use crate::directory::{Directory, RamDirectory};
     use crate::index::SegmentComponent;
-    use crate::indexer::doc_id_mapping::DocIdMapping;
     use crate::indexer::NoMergePolicy;
+    use crate::indexer::doc_id_mapping::DocIdMapping;
     use crate::query::QueryParser;
     use crate::schema::*;
     use crate::{
@@ -352,10 +373,12 @@ mod tests_indexsorting {
         let my_string_field = index.schema().get_field("string_field").unwrap();
         let searcher = index.reader()?.searcher();
         {
-            assert!(searcher
-                .doc::<TantivyDocument>(DocAddress::new(0, 0))?
-                .get_first(my_string_field)
-                .is_none());
+            assert!(
+                searcher
+                    .doc::<TantivyDocument>(DocAddress::new(0, 0))?
+                    .get_first(my_string_field)
+                    .is_none()
+            );
             assert_eq!(
                 searcher
                     .doc::<TantivyDocument>(DocAddress::new(0, 3))?
@@ -579,6 +602,25 @@ mod tests_indexsorting {
         assert_eq!(fast_field.get_val(0), DateTime::from_timestamp_secs(1001));
         assert_eq!(fast_field.get_val(1), DateTime::from_timestamp_secs(1000));
         assert_eq!(fast_field.get_val(2), DateTime::from_timestamp_secs(999));
+        Ok(())
+    }
+
+    #[test]
+    fn test_single_segment_index_writer_counts_distinct_terms() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let text_field = schema_builder.add_text_field("text", TEXT);
+        let other_field = schema_builder.add_text_field("other", TEXT);
+        let schema = schema_builder.build();
+        let mut writer = Index::builder()
+            .schema(schema)
+            .single_segment_index_writer(RamDirectory::default(), 15_000_000)?;
+        assert_eq!(writer.num_terms(), 0);
+        writer.add_document(doc!(text_field=>"alpha beta alpha"))?;
+        assert_eq!(writer.num_terms(), 2);
+        // The same word in another field is another term.
+        writer.add_document(doc!(text_field=>"beta gamma", other_field=>"alpha"))?;
+        assert_eq!(writer.num_terms(), 4);
+        assert_eq!(writer.most_values_in_a_fast_column(), 0);
         Ok(())
     }
 

@@ -1,9 +1,10 @@
+use std::io;
 use std::ops::Range;
 
 use crate::column_index::SerializableColumnIndex;
 use crate::column_index::multivalued_index::{MultiValueIndex, SerializableMultivalueIndex};
 use crate::column_index::serialize::SerializableOptionalIndex;
-use crate::iterable::Iterable;
+use crate::iterable::{ITERABLE_BLOCK_LEN, Iterable};
 use crate::{Cardinality, ColumnIndex, RowId, StackMergeOrder};
 
 /// Simple case:
@@ -139,6 +140,45 @@ impl Iterable<u32> for StackedStartOffsets<'_> {
             },
         )))
     }
+
+    fn try_for_each_block(&self, sink: &mut dyn FnMut(&[u32]) -> io::Result<()>) -> io::Result<()> {
+        // A source column's offsets are already cumulative. Decode and rebase the
+        // column in blocks; full and optional columns add exactly one per stored value.
+        let mut buffer = [0; ITERABLE_BLOCK_LEN];
+        let mut total = 0u32;
+        sink(&[total])?;
+        for (segment, index) in self.column_indexes.iter().enumerate() {
+            let (count, offsets) = match index {
+                ColumnIndex::Empty { .. } => continue,
+                ColumnIndex::Full => (
+                    self.stack_merge_order.columnar_range(segment).len() as u32,
+                    None,
+                ),
+                ColumnIndex::Optional(index) => (index.num_non_nulls(), None),
+                ColumnIndex::Multivalued(index) => {
+                    let offsets = index.get_start_index_column();
+                    (offsets.num_vals() - 1, Some((offsets, offsets.get_val(0))))
+                }
+            };
+            for start in (0..count).step_by(ITERABLE_BLOCK_LEN) {
+                let len = (count - start).min(ITERABLE_BLOCK_LEN as u32) as usize;
+                let batch = &mut buffer[..len];
+                if let Some((offsets, first)) = offsets {
+                    offsets.get_range(u64::from(start) + 1, batch);
+                    for offset in batch.iter_mut() {
+                        *offset = total + (*offset - first);
+                    }
+                } else {
+                    for (pos, offset) in batch.iter_mut().enumerate() {
+                        *offset = total + start + pos as u32 + 1;
+                    }
+                }
+                sink(batch)?;
+            }
+            total += offsets.map_or(count, |(offsets, first)| offsets.get_val(count) - first);
+        }
+        Ok(())
+    }
 }
 
 fn stack_start_offsets<'a>(
@@ -189,5 +229,42 @@ impl<'a> Iterable<RowId> for StackedOptionalIndex<'a> {
                     rows_it
                 }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::column_index::OptionalIndex;
+    use crate::column_index::multivalued_index::MultiValueIndexV1;
+    use crate::column_values::VecColumn;
+
+    #[test]
+    fn stacked_offset_blocks_match_scalar_for_legacy_and_current_columns() {
+        let indexes = [
+            ColumnIndex::Full,
+            OptionalIndex::for_test(4, &[0, 3]).into(),
+            MultiValueIndex::MultiValueIndexV1(MultiValueIndexV1 {
+                start_index_column: Arc::new(VecColumn::from(vec![0, 0, 2])),
+            })
+            .into(),
+            MultiValueIndex::for_test(&[0, 2, 2, 5]).into(),
+            ColumnIndex::Empty { num_docs: 1 },
+        ];
+        let order = StackMergeOrder::stack_for_test(&[ITERABLE_BLOCK_LEN as u32 + 1, 4, 2, 3, 1]);
+        let offsets = StackedStartOffsets {
+            column_indexes: &indexes,
+            stack_merge_order: &order,
+        };
+        let mut blocks = Vec::new();
+        offsets
+            .try_for_each_block(&mut |block| {
+                blocks.extend_from_slice(block);
+                Ok(())
+            })
+            .unwrap();
+        assert!(blocks.into_iter().eq(offsets.boxed_iter()));
     }
 }

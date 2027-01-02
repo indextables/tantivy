@@ -1,20 +1,20 @@
 //! Merge per-segment postings into increasing mapped document id order.
 
 use std::cmp::Reverse;
-use std::collections::binary_heap::PeekMut;
 use std::collections::BinaryHeap;
+use std::collections::binary_heap::PeekMut;
 
+use crate::DocId;
 use crate::docset::{DocSet, TERMINATED};
 use crate::postings::{Postings, SegmentPostings};
-use crate::DocId;
 
 /// Skip to the next posting whose document is present in `mapping`.
 pub(crate) fn next_mapped_doc(
     postings: &mut SegmentPostings,
-    mapping: &[Option<DocId>],
+    map_doc: impl Fn(DocId) -> Option<DocId>,
 ) -> Option<DocId> {
     while postings.doc() != TERMINATED {
-        if let Some(doc) = mapping[postings.doc() as usize] {
+        if let Some(doc) = map_doc(postings.doc()) {
             return Some(doc);
         }
         postings.advance();
@@ -30,7 +30,7 @@ struct MappedPostings<'a> {
 impl MappedPostings<'_> {
     fn advance(&mut self) -> Option<DocId> {
         self.postings.advance();
-        next_mapped_doc(&mut self.postings, self.mapping)
+        next_mapped_doc(&mut self.postings, |doc| self.mapping[doc as usize])
     }
 }
 
@@ -64,7 +64,7 @@ impl<'a> PostingsMerger<'a> {
         let doc_id_map = self.doc_id_map;
         for (segment_ord, mut postings) in segments {
             let mapping = &doc_id_map[segment_ord][..];
-            if let Some(doc) = next_mapped_doc(&mut postings, mapping) {
+            if let Some(doc) = next_mapped_doc(&mut postings, |doc| mapping[doc as usize]) {
                 self.heap.push(Reverse((doc, self.cursors.len())));
                 self.cursors.push(MappedPostings { postings, mapping });
             }

@@ -153,6 +153,12 @@ impl FastFieldsWriter {
         self.columnar_writer.mem_usage()
     }
 
+    /// The largest number of values one fast column holds so far: writing the columns out takes
+    /// 8 bytes for each, beside [`FastFieldsWriter::mem_usage`].
+    pub fn most_values_in_a_column(&self) -> usize {
+        self.columnar_writer.most_values_in_a_column()
+    }
+
     pub(crate) fn sort_order(
         &self,
         sort_field: &str,

@@ -47,16 +47,15 @@ fn detect_cardinality(
     merge_row_order: &MergeRowOrder,
 ) -> Cardinality {
     match merge_row_order {
-        MergeRowOrder::Stack(_) => column_indexes
+        MergeRowOrder::Stack(order) if order.filtered.is_none() => column_indexes
             .iter()
             .map(ColumnIndex::get_cardinality)
             .max()
             .unwrap_or(Cardinality::Full),
-        MergeRowOrder::Shuffled(shuffle_merge_order) => {
+        MergeRowOrder::Stack(_) | MergeRowOrder::Shuffled(_) => {
             let mut merged_cardinality = Cardinality::Full;
-            for (column_index, alive_bitset_opt) in column_indexes
-                .iter()
-                .zip(shuffle_merge_order.alive_bitsets.iter())
+            for (column_index, alive_bitset_opt) in
+                column_indexes.iter().zip(merge_row_order.alive_bitsets())
             {
                 let cardinality: Cardinality =
                     detect_cardinality_single_column_index(column_index, alive_bitset_opt);
@@ -78,11 +77,11 @@ pub fn merge_column_index<'a>(
     // downgraded thanks to deletes.
     let cardinality_after_merge = detect_cardinality(columns, merge_row_order);
     match merge_row_order {
-        MergeRowOrder::Stack(stack_merge_order) => {
+        MergeRowOrder::Stack(stack_merge_order) if stack_merge_order.filtered.is_none() => {
             merge_column_index_stacked(columns, cardinality_after_merge, stack_merge_order)
         }
-        MergeRowOrder::Shuffled(complex_merge_order) => {
-            merge_column_index_shuffled(columns, cardinality_after_merge, complex_merge_order)
+        MergeRowOrder::Stack(_) | MergeRowOrder::Shuffled(_) => {
+            merge_column_index_shuffled(columns, cardinality_after_merge, merge_row_order)
         }
     }
 }

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 pub use merge_dict_column::compute_merged_term_ord_mapping;
 pub use merge_mapping::{MergeRowOrder, ShuffleMergeOrder, StackMergeOrder};
+pub(crate) use merge_mapping::{SegmentLiveRows, SegmentWords};
 
 use super::writer::ColumnarSerializer;
 use crate::column::{serialize_column_mappable_to_u64, serialize_column_mappable_to_u128};
@@ -115,6 +116,23 @@ pub fn merge_columnar(
 
     serializer.finalize(merge_row_order.num_rows())?;
     Ok(())
+}
+
+/// Concatenates the live rows of each columnar in segment order.
+pub fn merge_columnar_with_deletes(
+    readers: &[&ColumnarReader],
+    required_columns: &[(String, ColumnType)],
+    alive: Vec<Option<common::ReadOnlyBitSet>>,
+    output: &mut impl io::Write,
+) -> io::Result<()> {
+    let max_rows = readers.iter().map(|reader| reader.num_docs()).collect();
+    let order = StackMergeOrder::with_deletes(max_rows, alive);
+    merge_columnar(
+        readers,
+        required_columns,
+        MergeRowOrder::Stack(order),
+        output,
+    )
 }
 
 fn dynamic_column_to_u64_monotonic(dynamic_column: DynamicColumn) -> Option<Column<u64>> {
@@ -366,12 +384,12 @@ fn is_empty_after_merge(
         return true;
     }
     match merge_row_order {
-        MergeRowOrder::Stack(_) => {
+        MergeRowOrder::Stack(order) if order.filtered.is_none() => {
             // If we are stacking the columnar, no rows are being deleted.
             false
         }
-        MergeRowOrder::Shuffled(shuffled) => {
-            if let Some(alive_bitset) = &shuffled.alive_bitsets[columnar_ord] {
+        MergeRowOrder::Stack(_) | MergeRowOrder::Shuffled(_) => {
+            if let Some(alive_bitset) = &merge_row_order.alive_bitsets()[columnar_ord] {
                 let column_index = column.column_index();
                 match column_index {
                     ColumnIndex::Empty { .. } => true,

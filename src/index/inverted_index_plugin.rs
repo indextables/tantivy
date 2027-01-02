@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use columnar::MonotonicallyMappableToU64;
-use common::JsonPathWriter;
+use common::{JsonPathWriter, RankedBitSet};
 use itertools::Itertools;
 use measure_time::debug_time;
 use tokenizer_api::BoxTokenStream;
@@ -23,16 +23,15 @@ use crate::fieldnorm::{FieldNormReader, FieldNormReaders, FieldNormsSerializer, 
 use crate::index::{Segment, SegmentComponent, SegmentReader};
 use crate::indexer::doc_id_mapping::{DocIdMapping, SegmentDocIdMapping};
 use crate::indexer::indexing_term::IndexingTerm;
-use crate::json_utils::{index_json_value, IndexingPositionsPerPath};
+use crate::json_utils::{IndexingPositionsPerPath, index_json_value};
 use crate::plugin::{PluginMergeContext, PluginWriter, PluginWriterContext, SegmentPlugin};
 use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
 use crate::postings::{
-    compute_table_memory_size, serialize_postings, IndexingContext, IndexingPosition,
-    InvertedIndexSerializer, PerFieldPostingsWriter, Postings, PostingsMerger, PostingsWriter,
-    SegmentPostings,
+    IndexingContext, IndexingPosition, InvertedIndexSerializer, PerFieldPostingsWriter, Postings,
+    PostingsMerger, PostingsWriter, SegmentPostings, compute_table_memory_size, serialize_postings,
 };
 use crate::schema::document::{Document, Value};
-use crate::schema::{Field, FieldType, Schema, DATE_TIME_PRECISION_INDEXED};
+use crate::schema::{DATE_TIME_PRECISION_INDEXED, Field, FieldType, Schema};
 use crate::space_usage::{ComponentSpaceUsage, FIELDNORMS, POSITIONS, POSTINGS, TERMDICT};
 use crate::termdict::{TermMerger, TermOrdinal};
 use crate::tokenizer::{FacetTokenizer, PreTokenizedStream, TextAnalyzer, Tokenizer};
@@ -148,6 +147,11 @@ pub struct InvertedIndexPluginWriter {
 }
 
 impl InvertedIndexPluginWriter {
+    /// The distinct terms of the segment so far, over all its fields.
+    pub(crate) fn num_terms(&self) -> usize {
+        self.ctx.term_index.len()
+    }
+
     pub(crate) fn new(ctx: &PluginWriterContext) -> crate::Result<Self> {
         let segment = ctx.segment;
         let schema = segment.schema();
@@ -467,10 +471,20 @@ fn merge_fieldnorms(ctx: &PluginMergeContext) -> crate::Result<()> {
             .iter()
             .map(|reader| reader.get_fieldnorms_reader(field))
             .collect::<Result<_, _>>()?;
-        for old_doc_addr in ctx.doc_id_mapping.iter_old_doc_addrs() {
-            let reader = &fieldnorms_readers[old_doc_addr.segment_ord as usize];
-            let fieldnorm_id = reader.fieldnorm_id(old_doc_addr.doc_id);
-            fieldnorms_data.push(fieldnorm_id);
+        if ctx.doc_id_mapping.stacked {
+            for (source, norms) in ctx.readers.iter().zip(&fieldnorms_readers) {
+                norms.append_live_fieldnorm_ids(
+                    source.num_docs(),
+                    source.alive_bitset(),
+                    &mut fieldnorms_data,
+                );
+            }
+        } else {
+            for old_doc_addr in ctx.doc_id_mapping.iter_old_doc_addrs() {
+                let reader = &fieldnorms_readers[old_doc_addr.segment_ord as usize];
+                let fieldnorm_id = reader.fieldnorm_id(old_doc_addr.doc_id);
+                fieldnorms_data.push(fieldnorm_id);
+            }
         }
         serializer.serialize_field(field, &fieldnorms_data)?;
     }
@@ -572,10 +586,6 @@ fn write_postings_for_field(
 
     let mut merged_terms = TermMerger::new(field_term_streams);
 
-    debug_assert_eq!(merged_doc_id_map.per_segment.len(), readers.len());
-    let segment_offsets = &merged_doc_id_map.segment_offsets;
-    let merged_doc_id_map = &merged_doc_id_map.per_segment;
-
     let total_num_tokens: u64 = estimate_total_num_tokens(readers, indexed_field)?;
 
     let mut field_serializer =
@@ -589,7 +599,7 @@ fn write_postings_for_field(
     );
 
     let mut segment_postings_containing_the_term: Vec<(usize, SegmentPostings)> = vec![];
-    let mut merger = PostingsMerger::new(merged_doc_id_map);
+    let mut merger = PostingsMerger::new(&merged_doc_id_map.per_segment);
 
     while merged_terms.advance() {
         segment_postings_containing_the_term.clear();
@@ -641,21 +651,23 @@ fn write_postings_for_field(
 
         if doc_id_mapping.is_trivial() {
             for (segment_ord, mut postings) in segment_postings_containing_the_term.drain(..) {
-                let mapping = &merged_doc_id_map[segment_ord];
-                if let Some(offset) = segment_offsets[segment_ord] {
+                if let Some(offset) = merged_doc_id_map.segment_offsets[segment_ord] {
                     if can_write_offset_postings(&field_serializer, &mut postings, has_term_freq) {
                         write_offset_postings(
                             &mut field_serializer,
                             &mut postings,
                             offset,
-                            mapping.len(),
+                            readers[segment_ord].max_doc() as usize,
                             has_term_freq,
                             &mut positions_buffer,
                         );
                         continue;
                     }
                 }
-                while let Some(doc) = crate::postings::next_mapped_doc(&mut postings, mapping) {
+                let lookup = merged_doc_id_map.lookup(segment_ord);
+                while let Some(doc) =
+                    crate::postings::next_mapped_doc(&mut postings, |doc| lookup.map(doc))
+                {
                     let term_freq = if has_term_freq {
                         postings.positions(&mut positions_buffer);
                         postings.term_freq()
@@ -693,22 +705,80 @@ fn write_postings_for_field(
 ///
 /// Both depend only on the [`SegmentDocIdMapping`], so they are built once per merge in
 /// [`write_postings_merge`] and shared, read-only, by every indexed field (and by the
-/// shuffled path's [`PostingsMerger`]). Building them costs O(total docs) time and a
-/// `Vec<Option<DocId>>` of `max_doc` entries per source segment.
+/// shuffled path's [`PostingsMerger`]). Stacks use a base per segment and index the
+/// alive bitsets of segments with deletes.
 struct MergedDocIdMap {
     /// `per_segment[segment_ord][old_doc_id]` is the new doc id, or `None` if the doc is
     /// dropped (deleted). Each inner vec has exactly `readers[segment_ord].max_doc()`
     /// entries.
     per_segment: Vec<Vec<Option<DocId>>>,
+    stacked: Vec<StackedSegmentMap>,
     /// `Some(base)` for a segment whose map is a plain offset (`old + base`), when the
-    /// mapping is stacked and the block remap is enabled; `None` otherwise. Same length as
-    /// `per_segment`.
+    /// mapping is stacked and the block remap is enabled; `None` otherwise.
     segment_offsets: Vec<Option<DocId>>,
 }
 
+struct StackedSegmentMap {
+    base: DocId,
+    alive: Option<RankedBitSet>,
+}
+
+enum DocIdLookup<'a> {
+    Offset(DocId),
+    Ranked(DocId, &'a RankedBitSet),
+    Dense(&'a [Option<DocId>]),
+}
+
+impl DocIdLookup<'_> {
+    #[inline]
+    fn map(&self, doc: DocId) -> Option<DocId> {
+        match self {
+            Self::Offset(base) => Some(base + doc),
+            Self::Ranked(base, alive) => Some(base + alive.rank(doc)?),
+            Self::Dense(map) => map[doc as usize],
+        }
+    }
+}
+
 impl MergedDocIdMap {
+    fn lookup(&self, segment_ord: usize) -> DocIdLookup<'_> {
+        if let Some(segment) = self.stacked.get(segment_ord) {
+            match &segment.alive {
+                Some(alive) => DocIdLookup::Ranked(segment.base, alive),
+                None => DocIdLookup::Offset(segment.base),
+            }
+        } else {
+            DocIdLookup::Dense(&self.per_segment[segment_ord])
+        }
+    }
+
     fn new(readers: &[SegmentReader], doc_id_mapping: &SegmentDocIdMapping) -> Self {
         debug_time!("build-merged-doc-id-map");
+        if doc_id_mapping.stacked {
+            let use_block_remap = use_block_remap(doc_id_mapping);
+            let mut stacked = Vec::with_capacity(readers.len());
+            let mut segment_offsets = Vec::with_capacity(readers.len());
+            let mut base = 0;
+            for (reader, alive) in readers.iter().zip(&doc_id_mapping.alive_bitsets) {
+                let direct = reader.num_docs() == reader.max_doc();
+                segment_offsets
+                    .push((use_block_remap && direct && reader.num_docs() != 0).then_some(base));
+                stacked.push(StackedSegmentMap {
+                    base,
+                    alive: if direct {
+                        None
+                    } else {
+                        alive.clone().map(RankedBitSet::new)
+                    },
+                });
+                base += reader.num_docs();
+            }
+            return MergedDocIdMap {
+                per_segment: Vec::new(),
+                stacked,
+                segment_offsets,
+            };
+        }
         let mut per_segment: Vec<Vec<Option<DocId>>> = readers
             .iter()
             .map(|reader| vec![None; reader.max_doc() as usize])
@@ -729,6 +799,7 @@ impl MergedDocIdMap {
         };
         MergedDocIdMap {
             per_segment,
+            stacked: Vec::new(),
             segment_offsets,
         }
     }
@@ -1080,10 +1151,10 @@ mod block_remap_tests {
 
     use super::{take_block_remap_calls, with_per_doc_remap};
     use crate::index::{Index, SegmentComponent};
-    use crate::indexer::merger::IndexMerger;
     use crate::indexer::NoMergePolicy;
+    use crate::indexer::merger::IndexMerger;
     use crate::schema::{
-        IndexRecordOption, Schema, TextFieldIndexing, TextOptions, INDEXED, STORED, TEXT,
+        INDEXED, IndexRecordOption, STORED, Schema, TEXT, TextFieldIndexing, TextOptions,
     };
     use crate::{IndexSettings, IndexWriter, Term};
 
@@ -1318,18 +1389,19 @@ mod merged_doc_id_map_tests {
 
     use super::{take_merged_map_builds, with_map_per_field, with_per_doc_remap};
     use crate::fastfield::AliveBitSet;
-    use crate::index::{Index, SegmentComponent};
-    use crate::indexer::merger::IndexMerger;
+    use crate::index::{Index, SegmentComponent, builtin_plugins};
     use crate::indexer::NoMergePolicy;
+    use crate::indexer::merger::IndexMerger;
+    use crate::plugin::PluginMergeContext;
     use crate::schema::{
-        IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST, INDEXED, STORED, TEXT,
+        FAST, Facet, INDEXED, IndexRecordOption, JsonObjectOptions, STORED, Schema, TEXT,
+        TextFieldIndexing, TextOptions,
     };
     use crate::{DocId, IndexSettings, IndexSortByField, IndexWriter, Order, Term};
 
     const WORDS: [&str; 7] = ["a", "b", "c", "été", "日本", "straße", "z"];
 
-    /// Indexed fields of the test schema: `basic`, `freqs`, `positions`, `id`, `sort`.
-    const NUM_INDEXED_FIELDS: usize = 5;
+    const NUM_INDEXED_FIELDS: usize = 13;
 
     #[derive(Debug, Clone)]
     enum Filter {
@@ -1371,9 +1443,23 @@ mod merged_doc_id_map_tests {
                 TextFieldIndexing::default().set_index_option(IndexRecordOption::WithFreqs),
             ),
         );
-        let positions = schema_builder.add_text_field("positions", TEXT | STORED);
+        let positions = schema_builder.add_text_field(
+            "positions",
+            TextOptions::from(TEXT | STORED).set_fast("raw"),
+        );
         let id = schema_builder.add_u64_field("id", INDEXED | STORED);
         let sort = schema_builder.add_u64_field("sort", INDEXED | FAST);
+        let signed = schema_builder.add_i64_field("signed", INDEXED | STORED | FAST);
+        let float = schema_builder.add_f64_field("float", INDEXED | STORED | FAST);
+        let flag = schema_builder.add_bool_field("flag", INDEXED | STORED | FAST);
+        let date = schema_builder.add_date_field("date", INDEXED | STORED | FAST);
+        let ip = schema_builder.add_ip_addr_field("ip", INDEXED | STORED | FAST);
+        let bytes = schema_builder.add_bytes_field("bytes", INDEXED | STORED | FAST);
+        let facet = schema_builder.add_facet_field("facet", STORED);
+        let json = schema_builder.add_json_field(
+            "json",
+            JsonObjectOptions::from(TEXT | STORED).set_fast("raw"),
+        );
         // Not indexed: no postings, the map is not built for it.
         let stored = schema_builder.add_text_field("stored", STORED);
         let settings = IndexSettings {
@@ -1407,6 +1493,15 @@ mod merged_doc_id_map_tests {
                         positions => text.clone(),
                         id => next_id,
                         sort => *sort_key,
+                        signed => -(next_id as i64),
+                        signed => next_id as i64,
+                        float => next_id as f64 / 4.0,
+                        flag => next_id % 2 == 0,
+                        date => crate::DateTime::from_timestamp_secs(next_id as i64),
+                        ip => std::net::Ipv6Addr::from(u128::from(next_id)),
+                        bytes => next_id.to_le_bytes().to_vec(),
+                        facet => Facet::from("/a/b"),
+                        json => serde_json::json!({"a": [text.clone(), "other"], "b": {"n": [next_id, 1]}}),
                         stored => text,
                     ))
                     .unwrap();
@@ -1447,7 +1542,7 @@ mod merged_doc_id_map_tests {
         let alive_specs = custom_alive;
         assert_eq!(segments.len(), alive_specs.len());
 
-        let merge = || {
+        let merge = |dense_reference| {
             let alive_bitsets = alive_specs
                 .iter()
                 .map(|alive| {
@@ -1464,7 +1559,22 @@ mod merged_doc_id_map_tests {
             )
             .unwrap();
             let segment = index.new_segment();
-            merger.write(&segment).unwrap();
+            if dense_reference {
+                let mapping = merger.get_doc_id_from_concatenated_data().unwrap();
+                for plugin in builtin_plugins() {
+                    plugin
+                        .merge(PluginMergeContext {
+                            readers: &merger.readers,
+                            doc_id_mapping: &mapping,
+                            target_segment: &segment,
+                            schema: &index.schema(),
+                            settings: index.settings(),
+                        })
+                        .unwrap();
+                }
+            } else {
+                merger.write(&segment).unwrap();
+            }
             [
                 SegmentComponent::Postings,
                 SegmentComponent::Positions,
@@ -1492,12 +1602,18 @@ mod merged_doc_id_map_tests {
             let bytes = f();
             outputs.push((label, take_merged_map_builds(), bytes));
         };
-        run("map once", &merge);
-        run("map per field", &|| with_map_per_field(merge));
-        run("map once, per-doc remap", &|| with_per_doc_remap(merge));
-        run("map per field, per-doc remap", &|| {
-            with_map_per_field(|| with_per_doc_remap(merge))
+        let production = || merge(false);
+        run("map once", &production);
+        run("map per field", &|| with_map_per_field(production));
+        run("map once, per-doc remap", &|| {
+            with_per_doc_remap(production)
         });
+        run("map per field, per-doc remap", &|| {
+            with_map_per_field(|| with_per_doc_remap(production))
+        });
+        if !sorted {
+            run("dense reference", &|| merge(true));
+        }
         outputs
     }
 
@@ -1561,6 +1677,28 @@ mod merged_doc_id_map_tests {
         }
     }
 
+    #[test]
+    fn compact_matches_dense_with_up_to_two_hundred_segments() {
+        for count in [1, 2, 17, 61, 100, 151, 200] {
+            let mut state = count as u64;
+            let specs: Vec<_> = (0..count)
+                .map(|ord| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1);
+                    let filter = match ord % 5 {
+                        0 => Filter::None,
+                        1 => Filter::Custom(1),
+                        2 => Filter::Delete(4),
+                        _ => Filter::Custom(3),
+                    };
+                    spec((state >> 58) as usize, filter)
+                })
+                .collect();
+            check(&specs, false);
+        }
+    }
+
     fn filter_strategy() -> impl Strategy<Value = Filter> {
         prop_oneof![
             2 => Just(Filter::None),
@@ -1613,12 +1751,12 @@ mod positions_block_tests {
     use proptest::prelude::*;
     use serde_json::json;
 
-    use super::{take_block_remap_calls, with_per_doc_remap, MAX_POSITIONS_PER_READ};
+    use super::{MAX_POSITIONS_PER_READ, take_block_remap_calls, with_per_doc_remap};
     use crate::index::{Index, SegmentComponent};
-    use crate::indexer::merger::IndexMerger;
     use crate::indexer::NoMergePolicy;
+    use crate::indexer::merger::IndexMerger;
     use crate::schema::{
-        IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST, INDEXED, STORED, TEXT,
+        FAST, INDEXED, IndexRecordOption, STORED, Schema, TEXT, TextFieldIndexing, TextOptions,
     };
     use crate::{IndexSettings, IndexSortByField, IndexWriter, Order, Term};
 

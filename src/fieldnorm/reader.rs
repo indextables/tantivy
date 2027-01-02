@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use super::{fieldnorm_to_id, id_to_fieldnorm};
+use crate::DocId;
 use crate::directory::{CompositeFile, FileSlice, OwnedBytes};
+use crate::fastfield::AliveBitSet;
 use crate::schema::{Field, Schema};
 use crate::space_usage::PerFieldSpaceUsage;
-use crate::DocId;
 
 /// Reader for the fieldnorm (for each document, the number of tokens indexed in the
 /// field) of all indexed fields in the index.
@@ -132,6 +133,25 @@ impl FieldNormReader {
                 fieldnorm_id
             }
             ReaderImplEnum::Const { fieldnorm_id, .. } => *fieldnorm_id,
+        }
+    }
+
+    pub(crate) fn append_live_fieldnorm_ids(
+        &self,
+        num_live_docs: DocId,
+        alive: Option<&AliveBitSet>,
+        output: &mut Vec<u8>,
+    ) {
+        match (&self.0, alive) {
+            (ReaderImplEnum::Const { fieldnorm_id, .. }, _) => {
+                output.resize(output.len() + num_live_docs as usize, *fieldnorm_id);
+            }
+            (ReaderImplEnum::FromData(data), None) => {
+                output.extend_from_slice(&data[..num_live_docs as usize]);
+            }
+            (ReaderImplEnum::FromData(data), Some(alive)) => {
+                output.extend(alive.iter_alive().map(|doc| data[doc as usize]));
+            }
         }
     }
 

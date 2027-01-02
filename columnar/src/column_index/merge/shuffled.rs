@@ -1,15 +1,20 @@
 use std::iter;
 
+use itertools::Either;
+
+use crate::columnar::SegmentLiveRows;
+
 use crate::column_index::{
-    SerializableColumnIndex, SerializableMultivalueIndex, SerializableOptionalIndex, Set,
+    MultiValueIndex, SerializableColumnIndex, SerializableMultivalueIndex,
+    SerializableOptionalIndex, Set,
 };
 use crate::iterable::Iterable;
-use crate::{Cardinality, ColumnIndex, RowId, ShuffleMergeOrder};
+use crate::{Cardinality, ColumnIndex, MergeRowOrder, RowId, ShuffleMergeOrder};
 
 pub fn merge_column_index_shuffled<'a>(
     column_indexes: &'a [ColumnIndex],
     cardinality_after_merge: Cardinality,
-    shuffle_merge_order: &'a ShuffleMergeOrder,
+    shuffle_merge_order: &'a MergeRowOrder,
 ) -> SerializableColumnIndex<'a> {
     match cardinality_after_merge {
         Cardinality::Full => SerializableColumnIndex::Full,
@@ -45,7 +50,7 @@ pub fn merge_column_index_shuffled<'a>(
 /// In other words the column_indexes passed as argument may NOT be multivalued.
 fn merge_column_index_shuffled_optional<'a>(
     column_indexes: &'a [ColumnIndex],
-    merge_order: &'a ShuffleMergeOrder,
+    merge_order: &'a MergeRowOrder,
 ) -> Box<dyn Iterable<RowId> + 'a> {
     Box::new(ShuffledIndex {
         column_indexes,
@@ -55,31 +60,64 @@ fn merge_column_index_shuffled_optional<'a>(
 
 struct ShuffledIndex<'a> {
     column_indexes: &'a [ColumnIndex],
-    merge_order: &'a ShuffleMergeOrder,
+    merge_order: &'a MergeRowOrder,
 }
 
 impl Iterable<u32> for ShuffledIndex<'_> {
     fn boxed_iter(&self) -> Box<dyn Iterator<Item = u32> + '_> {
-        Box::new(
-            self.merge_order
-                .iter_new_to_old_row_addrs()
-                .enumerate()
-                .filter_map(|(new_row_id, old_row_addr)| {
-                    let column_index = &self.column_indexes[old_row_addr.segment_ord as usize];
-                    let row_id = new_row_id as u32;
-                    if column_index.has_value(old_row_addr.row_id) {
-                        Some(row_id)
-                    } else {
-                        None
-                    }
-                }),
-        )
+        match self.merge_order {
+            MergeRowOrder::Stack(order) => {
+                let stack = order.filtered.as_ref().expect("filtered stack");
+                let rows = self
+                    .column_indexes
+                    .iter()
+                    .zip(&stack.max_rows)
+                    .zip(&stack.alive)
+                    .enumerate()
+                    .flat_map(move |(ordinal, ((index, &max), alive))| {
+                        let range = order.columnar_range(ordinal);
+                        match index {
+                            ColumnIndex::Full => Either::Left(range),
+                            ColumnIndex::Empty { .. } => Either::Left(0..0),
+                            ColumnIndex::Optional(_) | ColumnIndex::Multivalued(_) => {
+                                Either::Right(
+                                    SegmentLiveRows::new(max, alive.as_ref())
+                                        .enumerate()
+                                        .filter_map(move |(offset, row)| {
+                                            let has_value = match index {
+                                                ColumnIndex::Multivalued(
+                                                    MultiValueIndex::MultiValueIndexV2(index),
+                                                ) => index.optional_index.contains(row),
+                                                index => index.has_value(row),
+                                            };
+                                            has_value.then_some(range.start + offset as u32)
+                                        }),
+                                )
+                            }
+                        }
+                    });
+                Box::new(rows)
+            }
+            MergeRowOrder::Shuffled(order) => {
+                Box::new(order.iter_new_to_old_row_addrs().enumerate().filter_map(
+                    |(new_row_id, old_row_addr)| {
+                        let column_index = &self.column_indexes[old_row_addr.segment_ord as usize];
+                        let row_id = new_row_id as u32;
+                        if column_index.has_value(old_row_addr.row_id) {
+                            Some(row_id)
+                        } else {
+                            None
+                        }
+                    },
+                ))
+            }
+        }
     }
 }
 
 fn merge_column_index_shuffled_multivalued<'a>(
     column_indexes: &'a [ColumnIndex],
-    merge_order: &'a ShuffleMergeOrder,
+    merge_order: &'a MergeRowOrder,
 ) -> Box<dyn Iterable<RowId> + 'a> {
     Box::new(ShuffledMultivaluedIndex {
         column_indexes,
@@ -89,7 +127,7 @@ fn merge_column_index_shuffled_multivalued<'a>(
 
 struct ShuffledMultivaluedIndex<'a> {
     column_indexes: &'a [ColumnIndex],
-    merge_order: &'a ShuffleMergeOrder,
+    merge_order: &'a MergeRowOrder,
 }
 
 fn iter_num_values<'a>(
@@ -97,18 +135,21 @@ fn iter_num_values<'a>(
     merge_order: &'a ShuffleMergeOrder,
 ) -> impl Iterator<Item = u32> + 'a {
     merge_order.iter_new_to_old_row_addrs().map(|row_addr| {
-        let column_index = &column_indexes[row_addr.segment_ord as usize];
-        match column_index {
-            ColumnIndex::Empty { .. } => 0u32,
-            ColumnIndex::Full => 1,
-            ColumnIndex::Optional(optional_index) => {
-                u32::from(optional_index.contains(row_addr.row_id))
-            }
-            ColumnIndex::Multivalued(multivalued_index) => {
-                multivalued_index.range(row_addr.row_id).len() as u32
-            }
-        }
+        num_values(
+            &column_indexes[row_addr.segment_ord as usize],
+            row_addr.row_id,
+        )
     })
+}
+
+#[inline]
+fn num_values(index: &ColumnIndex, row: RowId) -> u32 {
+    match index {
+        ColumnIndex::Empty { .. } => 0,
+        ColumnIndex::Full => 1,
+        ColumnIndex::Optional(index) => u32::from(index.contains(row)),
+        ColumnIndex::Multivalued(index) => index.range(row).len() as u32,
+    }
 }
 
 /// Transforms an iterator containing the number of vals per row (with `num_rows` elements)
@@ -129,8 +170,35 @@ fn integrate_num_vals(num_vals: impl Iterator<Item = u32>) -> impl Iterator<Item
 
 impl Iterable<u32> for ShuffledMultivaluedIndex<'_> {
     fn boxed_iter(&self) -> Box<dyn Iterator<Item = u32> + '_> {
-        let num_vals_per_row = iter_num_values(self.column_indexes, self.merge_order);
-        Box::new(integrate_num_vals(num_vals_per_row))
+        match self.merge_order {
+            MergeRowOrder::Stack(order) => {
+                let stack = order.filtered.as_ref().expect("filtered stack");
+                let counts = self
+                    .column_indexes
+                    .iter()
+                    .zip(&stack.max_rows)
+                    .zip(&stack.alive)
+                    .enumerate()
+                    .flat_map(move |(ordinal, ((index, &max), alive))| {
+                        let live_count = order.columnar_range(ordinal).len();
+                        match index {
+                            ColumnIndex::Full => Either::Left(iter::repeat_n(1, live_count)),
+                            ColumnIndex::Empty { .. } => Either::Left(iter::repeat_n(1, 0)),
+                            ColumnIndex::Optional(_) | ColumnIndex::Multivalued(_) => {
+                                Either::Right(
+                                    SegmentLiveRows::new(max, alive.as_ref())
+                                        .map(move |row| num_values(index, row)),
+                                )
+                            }
+                        }
+                    });
+                Box::new(integrate_num_vals(counts))
+            }
+            MergeRowOrder::Shuffled(order) => {
+                let num_vals_per_row = iter_num_values(self.column_indexes, order);
+                Box::new(integrate_num_vals(num_vals_per_row))
+            }
+        }
     }
 }
 
@@ -169,7 +237,7 @@ mod tests {
                 row_id: 0u32,
             },
         ];
-        let shuffle_merge_order = ShuffleMergeOrder::for_test(&[2, 1], row_addrs);
+        let shuffle_merge_order = ShuffleMergeOrder::for_test(&[2, 1], row_addrs).into();
         let serializable_index = merge_column_index_shuffled(
             &column_indexes[..],
             Cardinality::Optional,
